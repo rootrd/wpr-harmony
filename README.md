@@ -8,6 +8,13 @@
 
 ![menu](docs/screenshots/menu.jpeg)
 
+## 下载
+
+- **v0.1.0 签名 HAP**（约 57 MB，含内置托管运行时）：[wpr-harmony-signed.hap](https://github.com/rootrd/wpr-harmony/releases/download/v0.1.0/wpr-harmony-signed.hap)
+  - SHA-256：`4153d7f63edb66517d6e308334ad6048dde6612f91ebce9626f371602fafc65c`
+  - 安装：`hdc install -r wpr-harmony-signed.hap`
+- Release 说明：[v0.1.0](https://github.com/rootrd/wpr-harmony/releases/tag/v0.1.0)
+
 ## 功能特性
 
 | 能力 | 说明 |
