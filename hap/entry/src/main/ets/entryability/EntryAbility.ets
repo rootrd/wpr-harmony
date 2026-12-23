@@ -4,6 +4,7 @@ import Want from '@ohos.app.ability.Want';
 import window from '@ohos.window';
 import hilog from '@ohos.hilog';
 import fs from '@ohos.file.fs';
+import { WprCore } from '../common/WprCore';
 
 const DOMAIN: number = 0x5B2B;
 const TAG: string = 'WprAbility';
@@ -17,6 +18,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('filesDir', this.context.filesDir);
     hilog.info(DOMAIN, TAG, 'onCreate, filesDir=%{public}s', this.context.filesDir);
     this.extractBundledRuntime();
+    WprCore.writeBuildInfo();
   }
 
   private rawList(dir: string): string[] {

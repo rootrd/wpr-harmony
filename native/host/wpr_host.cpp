@@ -14,6 +14,9 @@
 #include <mono/metadata/mono-config.h>
 #include <mono/metadata/debug-helpers.h>
 #include <mono/utils/mono-logger.h>
+#include <mono/metadata/exception.h>
+#include <mono/metadata/object.h>
+#include <mono/metadata/class.h>
 #include <cstdio>
 #include <unistd.h>
 #include <fcntl.h>
@@ -23,6 +26,11 @@
 #include <cctype>
 #include <hilog/log.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <unwind.h>
+#include <time.h>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -32,6 +40,371 @@
 #undef LOG_TAG
 #define LOG_DOMAIN 0x5B2B
 #define LOG_TAG "WprHost"
+
+// ============================================================================
+// A5: crash capture
+//   - Fatal signal handlers (SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE/SIGTRAP) on an
+//     alternate stack. The handler only uses async-signal-safe primitives,
+//     appends a block to <dataRoot>/crash.log (signal, fault address, key
+//     registers, build info, last runtime status, raw backtrace), then restores
+//     the default action and re-raises so the system still records its tombstone
+//     and crash statistics (crashes are never swallowed).
+//   - Mono unhandled-exception hook (type, message, managed stack trace).
+//   - Managed launch exceptions caught by the embedder (classified to codes).
+// ArkTS consumes crash.log at the next startup and shows it on the home page.
+// ============================================================================
+static char gCrashDataRoot[512];
+static volatile sig_atomic_t gInCrashHandler = 0;
+static std::string ReadTextFile(const std::string &path);
+
+struct CrashBuf {
+  char data[1024];
+  size_t len;
+  int fd;
+};
+
+static void CbFlush(CrashBuf *b) {
+  if (b->len && b->fd >= 0) {
+    size_t off = 0;
+    while (off < b->len) {
+      ssize_t w = write(b->fd, b->data + off, b->len - off);
+      if (w <= 0) break;
+      off += (size_t)w;
+    }
+  }
+  b->len = 0;
+}
+
+static void CbChar(CrashBuf *b, char c) {
+  if (b->len >= sizeof(b->data)) CbFlush(b);
+  b->data[b->len++] = c;
+}
+
+static void CbStr(CrashBuf *b, const char *s) {
+  if (!s) return;
+  while (*s) CbChar(b, *s++);
+}
+
+static void CbNStr(CrashBuf *b, const char *s, size_t n) {
+  if (!s) return;
+  for (size_t i = 0; i < n && s[i]; i++) CbChar(b, s[i]);
+}
+
+static void CbHex(CrashBuf *b, uintptr_t v) {
+  static const char digits[] = "0123456789abcdef";
+  CbStr(b, "0x");
+  bool started = false;
+  for (int i = (int)(sizeof(uintptr_t) * 2) - 1; i >= 0; i--) {
+    unsigned d = (unsigned)((v >> (i * 4)) & 0xf);
+    if (d != 0) started = true;
+    if (started || i == 0) CbChar(b, digits[d]);
+  }
+}
+
+static void CbDec(CrashBuf *b, long long v) {
+  char tmp[24];
+  int n = 0;
+  unsigned long long u;
+  if (v < 0) { CbChar(b, '-'); u = (unsigned long long)(-(v + 1)) + 1ULL; } else { u = (unsigned long long)v; }
+  if (u == 0) tmp[n++] = '0';
+  while (u > 0) { tmp[n++] = (char)('0' + (u % 10)); u /= 10; }
+  while (n > 0) CbChar(b, tmp[--n]);
+}
+
+static void CbTime(CrashBuf *b) {
+  time_t t = time(nullptr);
+  struct tm tmv;
+  gmtime_r(&t, &tmv);
+  char buf[32];
+  int n = 0;
+  auto put2 = [&](int v) { buf[n++] = (char)('0' + (v / 10) % 10); buf[n++] = (char)('0' + v % 10); };
+  int y = tmv.tm_year + 1900;
+  buf[n++] = (char)('0' + (y / 1000) % 10);
+  buf[n++] = (char)('0' + (y / 100) % 10);
+  buf[n++] = (char)('0' + (y / 10) % 10);
+  buf[n++] = (char)('0' + y % 10);
+  buf[n++] = '-'; put2(tmv.tm_mon + 1); buf[n++] = '-'; put2(tmv.tm_mday);
+  buf[n++] = 'T'; put2(tmv.tm_hour); buf[n++] = ':'; put2(tmv.tm_min); buf[n++] = ':'; put2(tmv.tm_sec);
+  buf[n++] = 'Z';
+  buf[n] = 0;
+  CbNStr(b, buf, (size_t)n);
+  CbStr(b, " (epoch ");
+  CbDec(b, (long long)t);
+  CbChar(b, ')');
+}
+
+// Appends the contents of <dataRoot>/<name> on one line (newlines -> spaces).
+static void CbDataFile(CrashBuf *b, const char *name, size_t maxLen) {
+  char path[640];
+  size_t rl = strlen(gCrashDataRoot);
+  size_t nl = strlen(name);
+  if (rl == 0 || rl + 1 + nl + 1 >= sizeof(path)) return;
+  memcpy(path, gCrashDataRoot, rl);
+  path[rl] = '/';
+  memcpy(path + rl + 1, name, nl + 1);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return;
+  char tmp[256];
+  size_t total = 0;
+  for (;;) {
+    ssize_t r = read(fd, tmp, sizeof(tmp));
+    if (r <= 0) break;
+    for (ssize_t i = 0; i < r && total < maxLen; i++) {
+      char c = tmp[i];
+      if (c == '\r') continue;
+      if (c == '\n' || c == '\t') c = ' ';
+      CbChar(b, c);
+      total++;
+    }
+    if (total >= maxLen) break;
+  }
+  close(fd);
+}
+
+static void CbOpenCrashLog(CrashBuf *b) {
+  b->len = 0;
+  b->fd = -1;
+  size_t rl = strlen(gCrashDataRoot);
+  if (rl == 0 || rl + 11 >= 640) return;
+  char path[640];
+  memcpy(path, gCrashDataRoot, rl);
+  memcpy(path + rl, "/crash.log", 11);
+  b->fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+}
+
+struct CrashUnwind {
+  CrashBuf *b;
+  int frame;
+};
+
+static _Unwind_Reason_Code CrashUnwindCb(struct _Unwind_Context *ctx, void *arg) {
+  CrashUnwind *st = (CrashUnwind *)arg;
+  uintptr_t ip = (uintptr_t)_Unwind_GetIP(ctx);
+  if (ip == 0) return _URC_NO_REASON;
+  CbStr(st->b, "  #");
+  CbDec(st->b, st->frame);
+  CbStr(st->b, " ");
+  CbHex(st->b, ip);
+  Dl_info info;
+  if (dladdr((void *)ip, &info) && info.dli_fname) {
+    CbStr(st->b, "  ");
+    CbStr(st->b, info.dli_fname);
+    if (info.dli_sname) {
+      CbStr(st->b, " (");
+      CbStr(st->b, info.dli_sname);
+      CbChar(st->b, ')');
+    }
+    if (info.dli_fbase) {
+      CbStr(st->b, " +");
+      CbHex(st->b, ip - (uintptr_t)info.dli_fbase);
+    }
+  }
+  CbChar(st->b, '\n');
+  st->frame++;
+  return st->frame >= 40 ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
+static void CrashReraiseDefault(int sig) {
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  sigaction(sig, &dfl, nullptr);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  sigprocmask(SIG_UNBLOCK, &set, nullptr);
+  syscall(SYS_tgkill, (pid_t)getpid(), (pid_t)syscall(SYS_gettid), sig);
+  _exit(128 + sig);
+}
+
+static void CrashSignalHandler(int sig, siginfo_t *info, void *uctx) {
+  if (gInCrashHandler) {
+    CrashReraiseDefault(sig);
+  }
+  gInCrashHandler = 1;
+
+  CrashBuf b;
+  CbOpenCrashLog(&b);
+  if (b.fd >= 0) {
+    CbStr(&b, "\n=== WPR crash (native signal) ===\ntime: ");
+    CbTime(&b);
+    CbStr(&b, "\nsignal: ");
+    const char *sname = "SIG?";
+    switch (sig) {
+      case SIGSEGV: sname = "SIGSEGV"; break;
+      case SIGBUS: sname = "SIGBUS"; break;
+      case SIGABRT: sname = "SIGABRT"; break;
+      case SIGILL: sname = "SIGILL"; break;
+      case SIGFPE: sname = "SIGFPE"; break;
+      case SIGTRAP: sname = "SIGTRAP"; break;
+      default: break;
+    }
+    CbStr(&b, sname);
+    CbStr(&b, " (");
+    CbDec(&b, sig);
+    CbStr(&b, ") code=");
+    CbDec(&b, info ? (long long)info->si_code : 0);
+    CbStr(&b, "\nfault: ");
+    CbHex(&b, info ? (uintptr_t)info->si_addr : 0);
+    CbStr(&b, "\nthread: pid=");
+    CbDec(&b, (long long)getpid());
+    CbStr(&b, " tid=");
+    CbDec(&b, (long long)syscall(SYS_gettid));
+#if defined(__aarch64__)
+    if (uctx) {
+      ucontext_t *uc = (ucontext_t *)uctx;
+      CbStr(&b, "\nregs: pc=");
+      CbHex(&b, (uintptr_t)uc->uc_mcontext.pc);
+      CbStr(&b, " lr=");
+      CbHex(&b, (uintptr_t)uc->uc_mcontext.regs[30]);
+      CbStr(&b, " sp=");
+      CbHex(&b, (uintptr_t)uc->uc_mcontext.sp);
+      CbStr(&b, " fp=");
+      CbHex(&b, (uintptr_t)uc->uc_mcontext.regs[29]);
+    }
+#else
+    (void)uctx;
+#endif
+    CbStr(&b, "\nlast_status: ");
+    CbDataFile(&b, "runtime_status.txt", 200);
+    CbStr(&b, "\nbuild_info: ");
+    CbDataFile(&b, "build_info.txt", 400);
+    CbStr(&b, "\nbacktrace (raw):\n");
+    CrashUnwind st = { &b, 0 };
+    _Unwind_Backtrace(CrashUnwindCb, &st);
+    CbStr(&b, "=== end ===\n");
+    CbFlush(&b);
+    close(b.fd);
+  }
+  CrashReraiseDefault(sig);
+}
+
+static void InstallCrashHandlers(const std::string &dataRoot) {
+  size_t n = dataRoot.size();
+  if (n >= sizeof(gCrashDataRoot)) n = sizeof(gCrashDataRoot) - 1;
+  memcpy(gCrashDataRoot, dataRoot.data(), n);
+  gCrashDataRoot[n] = 0;
+
+  static uint8_t altStack[64 * 1024];
+  stack_t ss;
+  memset(&ss, 0, sizeof(ss));
+  ss.ss_sp = altStack;
+  ss.ss_size = sizeof(altStack);
+  ss.ss_flags = 0;
+  sigaltstack(&ss, nullptr);
+
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = CrashSignalHandler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP };
+  for (int s : sigs) sigaction(s, &sa, nullptr);
+}
+
+// Regular-context append used by managed exception paths (not the signal handler).
+static void AppendCrashLog(const char *header, const std::string &body) {
+  if (gCrashDataRoot[0] == 0) return;
+  std::string path = std::string(gCrashDataRoot) + "/crash.log";
+  int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (fd < 0) return;
+  std::string block = std::string("\n=== WPR crash (") + header + ") ===\ntime: ";
+  time_t t = time(nullptr);
+  struct tm tmv;
+  gmtime_r(&t, &tmv);
+  char ts[40];
+  strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+  block += ts;
+  block += " (epoch " + std::to_string((long long)t) + ")\n";
+  block += body;
+  if (block.empty() || block.back() != '\n') block += "\n";
+  block += "=== end ===\n";
+  size_t off = 0;
+  while (off < block.size()) {
+    ssize_t w = write(fd, block.data() + off, block.size() - off);
+    if (w <= 0) break;
+    off += (size_t)w;
+  }
+  close(fd);
+}
+
+static std::string ToLowerAscii(std::string s) {
+  for (char &c : s) c = (char)tolower((unsigned char)c);
+  return s;
+}
+
+static std::string MonoExceptionToString(MonoObject *exc) {
+  if (!exc) return "(null)";
+  MonoObject *nested = nullptr;
+  MonoString *s = mono_object_to_string(exc, &nested);
+  if (!s) return "(unprintable exception)";
+  const char *u = mono_string_to_utf8(s);
+  std::string out = u ? u : "(unprintable exception)";
+  if (u) mono_free((void *)u);
+  return out;
+}
+
+static std::string MonoObjectClassName(MonoObject *obj) {
+  if (!obj) return "";
+  MonoClass *k = mono_object_get_class(obj);
+  if (!k) return "";
+  const char *ns = mono_class_get_namespace(k);
+  const char *nm = mono_class_get_name(k);
+  std::string out;
+  if (ns && *ns) {
+    out += ns;
+    out += ".";
+  }
+  if (nm) out += nm;
+  return out;
+}
+
+static std::string FirstLine(const std::string &s, size_t maxLen) {
+  std::string out;
+  for (char c : s) {
+    if (c == '\r') continue;
+    if (c == '\n') break;
+    out.push_back(c);
+    if (out.size() >= maxLen) break;
+  }
+  return out;
+}
+
+// Maps a managed exception to structured runtime error codes (docs/error-codes.md).
+static const char *ClassifyManagedException(MonoObject *exc, const std::string &text) {
+  std::string cls = ToLowerAscii(MonoObjectClassName(exc));
+  std::string hay = ToLowerAscii(cls + " " + text);
+  if (hay.find("outofmemory") != std::string::npos || hay.find("out of memory") != std::string::npos ||
+      hay.find("memorypointers") != std::string::npos) {
+    return "E_OOM";
+  }
+  if (hay.find("nosuitablegraphicsdevice") != std::string::npos || hay.find("opengl") != std::string::npos ||
+      hay.find("gles") != std::string::npos || hay.find("egl") != std::string::npos ||
+      hay.find("gl context") != std::string::npos || hay.find("graphics device") != std::string::npos ||
+      hay.find("gl_context") != std::string::npos) {
+    return "E_GLES_UNSUPPORTED";
+  }
+  if (cls == "system.dllnotfoundexception" || cls == "system.io.filenotfoundexception" ||
+      cls == "system.typeloadexception" || cls == "system.badimageformatexception" ||
+      cls == "system.entrypointnotfoundexception" || cls == "system.missingmethodexception") {
+    return "E_GAME_LOAD_FAILED";
+  }
+  return "E_GAME_EXCEPTION";
+}
+
+// Called by Mono for exceptions that escape every managed handler (including
+// background threads). Mono then terminates the process (SIGABRT via assert).
+static void MonoUnhandledExceptionHook(MonoObject *exc, void *user_data) {
+  (void)user_data;
+  std::string text = MonoExceptionToString(exc);
+  OH_LOG_ERROR(LOG_APP, "WprGame: unhandled managed exception: %{public}s", FirstLine(text, 400).c_str());
+  std::string body = "managed unhandled exception:\n" + text + "\nlast_status: ";
+  std::string st = ReadTextFile(std::string(gCrashDataRoot) + "/runtime_status.txt");
+  body += FirstLine(st, 200);
+  body += "\n";
+  AppendCrashLog("managed unhandled exception", body);
+}
 
 static void RequestOhosJit() {
   int ret = prctl(0x6a6974, 0UL, 0UL, 0UL, 0UL); // 0x6a6974 == "jit"
@@ -207,6 +580,7 @@ static void ConvertWmaInDir(const std::string &dir) {
 
 static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string &cfg) {
   RequestOhosJit();
+  InstallCrashHandlers(dataRoot);
   WriteStatusFile(dataRoot, "STARTING");
   std::string runtimeDir = dataRoot + "/runtime";
   // Give Mono/mcs a writable HOME so IsolatedStorage (XDG dirs) stays inside the app sandbox.
@@ -218,12 +592,12 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   mkdir((dataRoot + "/.local/share").c_str(), 0777);
   if (cfg.empty()) {
     OH_LOG_ERROR(LOG_APP, "WprGame: launch.cfg missing/empty");
-    WriteStatusFile(dataRoot, "ERROR:启动配置缺失，请返回应用重新点击启动");
+    WriteStatusFile(dataRoot, "ERROR:E_LAUNCH_CFG:缺少启动配置（launch.cfg），请返回应用重新点击启动");
     return -20;
   }
   size_t p = cfg.find('\n');
   if (p == std::string::npos) {
-    WriteStatusFile(dataRoot, "ERROR:启动配置格式无效，请重新点击启动");
+    WriteStatusFile(dataRoot, "ERROR:E_LAUNCH_CFG:启动配置格式无效，请返回应用重新点击启动");
     return -21;
   }
   std::string installDir = cfg.substr(0, p);
@@ -301,15 +675,16 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   MonoDomain *domain = mono_jit_init_version("WPR", "v4.0.30319");
   if (!domain) {
     OH_LOG_ERROR(LOG_APP, "WprGame: mono_jit_init_version failed");
-    WriteStatusFile(dataRoot, "ERROR:Mono 运行时初始化失败");
+    WriteStatusFile(dataRoot, "ERROR:E_RUNTIME_INIT:Mono 运行时初始化失败");
     return -22;
   }
+  mono_install_unhandled_exception_hook(MonoUnhandledExceptionHook, nullptr);
   std::string launcher = runtimeDir + "/WPR.Launcher.dll";
   MonoAssembly *assembly = mono_domain_assembly_open(domain, launcher.c_str());
   if (!assembly) {
     OH_LOG_ERROR(LOG_APP, "WprGame: cannot open %{public}s", launcher.c_str());
     mono_jit_cleanup(domain);
-    WriteStatusFile(dataRoot, "ERROR:缺少 WPR.Launcher.dll，请重新安装应用");
+    WriteStatusFile(dataRoot, "ERROR:E_LAUNCHER_MISSING:缺少 WPR.Launcher.dll，请重新安装应用");
     return -23;
   }
   MonoImage *image = mono_assembly_get_image(assembly);
@@ -319,7 +694,7 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   if (!method) {
     OH_LOG_ERROR(LOG_APP, "WprGame: WPR.Launcher.Program:Main not found");
     mono_jit_cleanup(domain);
-    WriteStatusFile(dataRoot, "ERROR:启动入口方法缺失（WPR.Launcher.dll 版本不匹配）");
+    WriteStatusFile(dataRoot, "ERROR:E_LAUNCHER_MISSING:启动入口方法缺失（WPR.Launcher.dll 版本不匹配）");
     return -24;
   }
   MonoString *arg0 = mono_string_new(domain, installDir.c_str());
@@ -330,11 +705,14 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   OH_LOG_INFO(LOG_APP, "WprGame: invoking managed launcher (JIT)");
   MonoObject *result = mono_runtime_invoke(method, nullptr, args, &exception);
   if (exception) {
-    MonoObject *exc2 = nullptr;
-    MonoString *msg = mono_object_to_string(exception, &exc2);
-    OH_LOG_ERROR(LOG_APP, "WprGame: managed exception: %{public}s", msg ? mono_string_to_utf8(msg) : "(null)");
+    std::string text = MonoExceptionToString(exception);
+    const char *code = ClassifyManagedException(exception, text);
+    std::string first = FirstLine(text, 400);
+    OH_LOG_ERROR(LOG_APP, "WprGame: managed exception [%{public}s]: %{public}s", code, first.c_str());
+    std::string body = "managed exception during launch (code " + std::string(code) + "):\n" + text + "\n";
+    AppendCrashLog("managed exception during launch", body);
     mono_jit_cleanup(domain);
-    WriteStatusFile(dataRoot, "ERROR:游戏启动异常，详情见运行日志");
+    WriteStatusFile(dataRoot, std::string("ERROR:") + code + ":" + first);
     return -25;
   }
   int code = result ? *(reinterpret_cast<int *>(mono_object_unbox(result))) : 0;
@@ -344,7 +722,7 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
     // Managed side already reports specific ERROR:... reasons; keep it if present.
     std::string cur = ReadTextFile(dataRoot + "/runtime_status.txt");
     if (cur.find("ERROR:") != 0) {
-      WriteStatusFile(dataRoot, "ERROR:游戏异常退出（错误码 " + std::to_string(code) + "）");
+      WriteStatusFile(dataRoot, "ERROR:E_GAME_EXCEPTION:游戏异常退出（错误码 " + std::to_string(code) + "）");
     }
   }
   return code;
@@ -354,6 +732,7 @@ extern "C" __attribute__((visibility("default"))) int wpr_sdl_main(int argc, cha
   std::string dataRoot = "/data/storage/el2/base/haps/entry/files/wpr";
   const char *envRoot = getenv("WPR_DATA_ROOT");
   if (envRoot && *envRoot) dataRoot = envRoot;
+  InstallCrashHandlers(dataRoot);
   std::string cfgPath = dataRoot + "/launch.cfg";
   std::string cfg = ReadTextFile(cfgPath);
   if (!cfg.empty()) {
@@ -362,6 +741,6 @@ extern "C" __attribute__((visibility("default"))) int wpr_sdl_main(int argc, cha
     return WprRunGameOnSdlThread(dataRoot, cfg);
   }
   OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: launch.cfg missing, nothing to run");
-  WriteStatusFile(dataRoot, "ERROR:缺少启动配置（launch.cfg）");
+  WriteStatusFile(dataRoot, "ERROR:E_LAUNCH_CFG:缺少启动配置（launch.cfg）");
   return -1;
 }

@@ -2,6 +2,8 @@ import wprCore from 'libentry.so';
 import fileIo from '@ohos.file.fs';
 import picker from '@ohos.file.picker';
 import hilog from '@ohos.hilog';
+import bundleManager from '@ohos.bundle.bundleManager';
+import deviceInfo from '@ohos.deviceInfo';
 
 const DOMAIN: number = 0x5B2B;
 const TAG: string = 'WprCore';
@@ -69,6 +71,11 @@ export interface LaunchResult {
   message?: string;
   exitCode?: number;
   runtime?: RuntimeReport;
+}
+
+export interface StatusError {
+  code: string;
+  message: string;
 }
 
 export interface InstalledApp {
@@ -179,6 +186,134 @@ export class WprCore {
     return WprCore.dataDir() + '/runtime_status.txt';
   }
 
+  static crashLogPath(): string {
+    return WprCore.dataDir() + '/crash.log';
+  }
+
+  static crashLastPath(): string {
+    return WprCore.dataDir() + '/crash_last.log';
+  }
+
+  // Removes a stale crash log before a fresh launch so crash.log always reflects
+  // the current game session (faults are appended by the native host).
+  static clearCrashLog(): void {
+    try {
+      if (fileIo.accessSync(WprCore.crashLogPath())) {
+        fileIo.unlinkSync(WprCore.crashLogPath());
+      }
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  // Called once on the home page: returns the crash log written by the previous
+  // session (if any) and archives it as crash_last.log so it is reported once.
+  static consumeCrashLog(): string {
+    try {
+      const path = WprCore.crashLogPath();
+      if (!fileIo.accessSync(path)) return '';
+      const text = fileIo.readTextSync(path);
+      try {
+        if (fileIo.accessSync(WprCore.crashLastPath())) {
+          fileIo.unlinkSync(WprCore.crashLastPath());
+        }
+        fileIo.renameSync(path, WprCore.crashLastPath());
+      } catch (err) {
+        // keep crash.log for the next attempt
+      }
+      return text;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  // Parses runtime_status.txt content: "ERROR:<CODE>:<detail>".
+  // Legacy lines written without a code ("ERROR:<chinese message>") map to GAME_ERROR.
+  static parseStatusError(status: string): StatusError | null {
+    if (!status.startsWith('ERROR:')) return null;
+    const rest = status.substring(6).trim();
+    const idx = rest.indexOf(':');
+    if (idx > 0) {
+      const code = rest.substring(0, idx);
+      if (WprCore.isErrorCodeToken(code)) {
+        return { code: code, message: rest.substring(idx + 1).trim() };
+      }
+    }
+    return { code: 'GAME_ERROR', message: rest };
+  }
+
+  private static isErrorCodeToken(token: string): boolean {
+    if (token.length < 3 || token.length > 40) return false;
+    if (token.charAt(0) !== 'E' || token.charAt(1) !== '_') return false;
+    for (let i = 2; i < token.length; i++) {
+      const c = token.charAt(i);
+      const upper = c >= 'A' && c <= 'Z';
+      const digit = c >= '0' && c <= '9';
+      if (!upper && !digit && c !== '_') return false;
+    }
+    return true;
+  }
+
+  // Writes app/device/build metadata next to runtime files; the native crash
+  // handler embeds this file in crash.log (it cannot call ArkTS APIs).
+  static writeBuildInfo(): void {
+    try {
+      WprCore.ensureDirs();
+      let version = 'unknown';
+      let code = 0;
+      try {
+        const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+        version = info.versionName;
+        code = info.versionCode;
+      } catch (err) {
+        // keep defaults
+      }
+      const lines: string[] = [
+        'app=' + version + ' (' + code + ')',
+        'device=' + deviceInfo.manufacture + ' ' + deviceInfo.marketName + ' (' + deviceInfo.productModel + ')',
+        'os=' + deviceInfo.osFullName + ' api=' + deviceInfo.sdkApiVersion,
+        'abi=' + deviceInfo.abiList,
+        'writtenAt=' + new Date().toISOString()
+      ];
+      const path = WprCore.dataDir() + '/build_info.txt';
+      const fd = fileIo.openSync(path,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      try {
+        fileIo.writeSync(fd.fd, lines.join('\n') + '\n');
+      } finally {
+        fileIo.closeSync(fd);
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'writeBuildInfo failed');
+    }
+  }
+
+  // Saves the given crash log through the system document picker (no storage permission).
+  static async exportCrash(text: string): Promise<boolean> {
+    try {
+      const d = new Date();
+      const pad = (n: number): string => (n < 10 ? '0' + n : '' + n);
+      const name = 'wpr-crash-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+        pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.log';
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [name];
+      const documentPicker = new picker.DocumentViewPicker();
+      const uris = await documentPicker.save(options);
+      if (uris.length === 0) return false;
+      const fd = fileIo.openSync(uris[0],
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(fd.fd, text);
+      } finally {
+        fileIo.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'exportCrash failed');
+      return false;
+    }
+  }
+
   // Classifies native/launch error codes into actionable Chinese messages.
   // Keep in sync with docs/error-codes.md.
   static describeError(code: string | undefined, fallback: string): string {
@@ -221,6 +356,23 @@ export class WprCore {
         return '解包失败：存储空间不足或压缩包损坏';
       case 'RUNTIME_MISSING':
         return '运行时组件缺失，请重新安装应用';
+      case 'GAME_ERROR':
+        return fallback.length > 0 ? fallback : '游戏启动失败';
+      case 'E_OOM':
+        return '内存不足，游戏无法继续运行。请关闭后台应用后重试，或重启设备释放内存';
+      case 'E_GLES_UNSUPPORTED':
+        return '图形初始化失败：设备 GPU 驱动不支持游戏所需的 OpenGL ES 特性（需要 GLES 3.0+）或图形上下文创建失败';
+      case 'E_GAME_LOAD_FAILED':
+        return fallback.length > 0 ? '游戏程序集加载失败（缺少依赖 DLL 或版本不匹配）：' + fallback
+          : '游戏程序集加载失败（缺少依赖 DLL 或版本不匹配）';
+      case 'E_GAME_EXCEPTION':
+        return fallback.length > 0 ? '游戏运行异常：' + fallback : '游戏运行异常，详情见崩溃日志';
+      case 'E_RUNTIME_INIT':
+        return 'Mono 运行时初始化失败，请重启设备后重试，仍失败请重新安装应用';
+      case 'E_LAUNCHER_MISSING':
+        return fallback.length > 0 ? fallback : '启动组件缺失或版本不匹配（WPR.Launcher.dll），请重新安装应用';
+      case 'E_LAUNCH_CFG':
+        return fallback.length > 0 ? fallback : '启动配置缺失，请返回应用重新点击启动';
       default:
         return fallback.length > 0 ? fallback : '未知错误';
     }

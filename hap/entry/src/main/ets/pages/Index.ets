@@ -46,6 +46,9 @@ struct Index {
   @State private installTotal: number = 0;
   @State private installPhase: string = '';
   @State private achToast: AchToastItem | null = null;
+  @State private crashBanner: string = '';
+  @State private crashText: string = '';
+  @State private showCrash: boolean = false;
   private sdlWindowId: number = 0;
   private installTimer: number = -1;
   private gameTimer: number = -1;
@@ -58,6 +61,36 @@ struct Index {
     this.apps = WprCore.loadApps();
     this.refreshRuntime();
     this.loadAllIcons();
+    const crash = WprCore.consumeCrashLog();
+    if (crash.length > 0) {
+      this.crashText = crash;
+      this.crashBanner = this.crashHeadline(crash);
+    }
+  }
+
+  // Builds a one-line summary from crash.log (native signal block or managed exception).
+  private crashHeadline(text: string): string {
+    const lines = text.split('\n');
+    let signal = '';
+    let managed = false;
+    for (const line of lines) {
+      if (signal.length === 0 && line.startsWith('signal: ')) {
+        signal = line.substring(8).trim();
+      }
+      if (line.indexOf('managed unhandled exception') >= 0 || line.indexOf('managed exception') >= 0) {
+        managed = true;
+      }
+    }
+    if (signal.length > 32) signal = signal.substring(0, 32);
+    if (signal.length > 0) return '上次运行异常崩溃（' + signal + '）';
+    if (managed) return '上次运行因未处理异常退出';
+    return '上次运行异常退出';
+  }
+
+  private async exportCrash(): Promise<void> {
+    if (this.crashText.length === 0) return;
+    const ok = await WprCore.exportCrash(this.crashText);
+    this.message = ok ? '崩溃日志已导出' : '未导出崩溃日志';
   }
 
   private refreshRuntime(): void {
@@ -276,6 +309,7 @@ struct Index {
       this.achTimer = -1;
     }
     try {
+      WprCore.clearCrashLog();
       this.writeTextFile(WprCore.runtimeStatusPath(), 'STARTING');
       this.writeTextFile(WprCore.notificationsPath(), '');
     } catch (err) {
@@ -294,13 +328,15 @@ struct Index {
     if (!this.sdlActive) return;
     const status = this.readTextFile(WprCore.runtimeStatusPath()).trim();
     if (status.startsWith('ERROR:')) {
-      const msg = status.substring(6).trim();
+      const err = WprCore.parseStatusError(status);
       this.handleGameExit();
       this.message = '';
+      const code = err !== null ? err.code : 'GAME_ERROR';
+      const detail = err !== null ? err.message : status.substring(6).trim();
       this.showLaunchInfo = {
         ok: false,
-        code: 'GAME_ERROR',
-        message: msg.length > 0 ? msg : '游戏启动失败'
+        code: code,
+        message: WprCore.describeError(code, detail)
       };
       return;
     }
@@ -590,6 +626,52 @@ struct Index {
           .margin({ bottom: 12 })
         }
 
+        // Last-session crash banner (native signal / managed exception captured in crash.log)
+        if (this.crashBanner.length > 0) {
+          Row() {
+            Column() {
+              Text(this.crashBanner)
+                .fontSize(13)
+                .fontColor('#F0B273')
+              Text('可查看详情，或导出日志后反馈')
+                .fontSize(11)
+                .fontColor('#C9A27A')
+                .margin({ top: 2 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
+            Button('查看')
+              .fontSize(12)
+              .height(30)
+              .backgroundColor('#3A2E24')
+              .fontColor('#F0B273')
+              .onClick(() => this.showCrash = true)
+            Button('导出')
+              .fontSize(12)
+              .height(30)
+              .backgroundColor('#3A2E24')
+              .fontColor('#F0B273')
+              .margin({ left: 8 })
+              .onClick(() => this.exportCrash())
+            Button('忽略')
+              .fontSize(12)
+              .height(30)
+              .backgroundColor('#25324B')
+              .fontColor('#8FA3C4')
+              .margin({ left: 8 })
+              .onClick(() => {
+                this.crashBanner = '';
+                this.crashText = '';
+              })
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .borderRadius(10)
+          .backgroundColor('#2F271C')
+          .margin({ bottom: 12 })
+        }
+
         Scroll() {
           Column() {
             if (this.apps.length === 0) {
@@ -784,6 +866,59 @@ struct Index {
               .onClick(() => this.showLaunchInfo = null)
           }
           .width('82%')
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      // Crash log viewer overlay
+      if (this.showCrash) {
+        Column() {
+          Column() {
+            Row() {
+              Text('崩溃日志')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#F2F6FC')
+              Blank()
+              Text('×')
+                .fontSize(20)
+                .fontColor('#8FA3C4')
+                .onClick(() => this.showCrash = false)
+            }
+            .width('100%')
+
+            Scroll() {
+              Text(this.crashText)
+                .fontSize(11)
+                .fontColor('#C7D5EC')
+                .width('100%')
+            }
+            .height('62%')
+            .width('100%')
+            .margin({ top: 10 })
+            .padding(10)
+            .borderRadius(8)
+            .backgroundColor('#0E1626')
+
+            Row() {
+              Button('导出')
+                .backgroundColor('#334155')
+                .onClick(() => this.exportCrash())
+              Button('关闭')
+                .backgroundColor('#2F6FED')
+                .margin({ left: 12 })
+                .onClick(() => this.showCrash = false)
+            }
+            .margin({ top: 14 })
+          }
+          .width('86%')
           .padding(22)
           .borderRadius(16)
           .backgroundColor('#1B2437')
