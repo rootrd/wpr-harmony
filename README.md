@@ -47,6 +47,7 @@ patches/fna3d-ohos.patch FNA3D 相对上游的补丁（aspect-fit 呈现、faux 
 native/host/             libwprhost.so 宿主（Mono 嵌入 + SDL 线程 + WMA 预转换 + stdout 日志 tee）
 native/build-mono-ohos.sh     Mono 6.12 OHOS 交叉编译脚本
 native/build-fna-ohos.sh      FNA3D + FAudio OHOS 交叉编译脚本
+native/build-host-ohos.sh     宿主 libwprhost.so 交叉编译脚本
 native/wpr_conv.c             libwprconv.so 源码（FFmpeg WMA→OGG）
 testgame/                自建 XNA 冒烟测试游戏源码
 docs/screenshots/        真机截图
@@ -98,6 +99,7 @@ docs/screenshots/        真机截图
 
 ### 重新编译原生组件
 
+- 宿主 `libwprhost.so`：`bash native/build-host-ohos.sh`（用 OHOS clang++ 编译 `native/host/wpr_host.cpp` 为静态 libc++ 的共享库，随后在 `.dynstr` 内把 `NEEDED libmonosgen-2.0.so.1` 原位改为 `libmonosgen-2.0.so`）；可通过环境变量 `OHOS_NDK` / `SYSROOT` / `CXX_INCLUDE` / `MONO_PREFIX` / `HOST_SRC` / `OUT` 指定工具链与路径，脚本顶部注释有 Linux 构建机示例。仅导出 `wpr_launch` 与 `wpr_sdl_main`（`-fvisibility=hidden`）。
 - FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。
 - Mono：`native/build-mono-ohos.sh`（Mono 6.12 源码 + syroot；注意 OHOS musl 加载器要求库同时带 `DT_GNU_HASH` 与 `DT_HASH`，链接需 `-Wl,-z,max-page-size=4096`，SONAME 需为 `libmonosgen-2.0.so` 而不是 `.so.1`）。
 - FNA：在 `managed/fna-src-patched/` 的基础上应用 `patches/fna-ohos.patch`（或直接取上游 FNA 源码打补丁），`dotnet build FNA.Core.csproj -c Release`（netstandard2.0）。

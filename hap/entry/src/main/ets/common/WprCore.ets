@@ -223,14 +223,6 @@ export class WprCore {
     fileIo.closeSync(fd);
   }
 
-  static monoSmoke(): LaunchResult {
-    return JSON.parse(wprCore.monoSmoke(WprCore.runtimeDir())) as LaunchResult;
-  }
-
-  static monoAudit(): string {
-    return wprCore.monoAudit();
-  }
-
   static removeRecursive(dir: string): void {
     try {
       if (!fileIo.accessSync(dir)) return;

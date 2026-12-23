@@ -59,7 +59,4 @@ export function startInstall(xapPath: string, destDir: string): string;
 export function getInstallState(): string;
 export function scanWma(rootDir: string): string;
 export function checkRuntime(runtimeDir: string): string;
-export function jitProbe(): string;
 export function launchApp(installDir: string, entryPoint: string, runtimeDir: string): string;
-export function monoSmoke(runtimeDir: string): string;
-export function monoAudit(): string;

@@ -4,7 +4,6 @@
 // and the launch ABI contract for a future OHOS Mono/FNA runtime host.
 
 #include "zip_reader.h"
-#include "mono_und_syms.h"
 
 #include <node_api.h>
 #include <hilog/log.h>
@@ -378,7 +377,7 @@ static bool JitExecGuarded(void *p) {
   return ok;
 }
 
-static bool JitProbe() {
+static bool JitProbeUncached() {
   // bti c; mov w0,#42; ret  (BTI landing pad for ARM64 BTI-enabled processes)
   unsigned char code[] = {0x5f, 0x24, 0x03, 0xd5,
                           0x40, 0x05, 0x80, 0x52,
@@ -440,6 +439,13 @@ static bool JitProbe() {
   return ok;
 }
 
+static bool JitProbe() {
+  // Probe once per process (mmap RWX + execute a tiny bti c stub); cache the result.
+  static int cached = -1;
+  if (cached < 0) cached = JitProbeUncached() ? 1 : 0;
+  return cached == 1;
+}
+
 static std::string RuntimeJson(const RuntimeCheck &rc) {
   std::string out = "{\"ready\":" + std::string(rc.ready ? "true" : "false") +
                     ",\"jitAvailable\":" + (JitProbe() ? "true" : "false") + ",\"libs\":{";
@@ -482,12 +488,6 @@ static napi_value ReturnJson(napi_env env, const std::string &json) {
   napi_value result;
   napi_create_string_utf8(env, json.c_str(), json.size(), &result);
   return result;
-}
-
-static napi_value JitProbeFn(napi_env env, napi_callback_info info) {
-  bool ok = JitProbe();
-  OH_LOG_INFO(LOG_APP, "JIT probe: %{public}s", ok ? "SUPPORTED" : "BLOCKED");
-  return ReturnJson(env, std::string("{\"jitAvailable\":") + (ok ? "true" : "false") + "}");
 }
 
 static std::string ErrorJson(const std::string &code, const std::string &msg) {
@@ -745,199 +745,6 @@ static napi_value LaunchApp(napi_env env, napi_callback_info info) {
                          ",\"code\":\"LAUNCHED\",\"exitCode\":" + std::to_string(ret) + "}");
 }
 
-static sigjmp_buf gMonoJump;
-static volatile int gMonoSignal = 0;
-static volatile unsigned long long gMonoPc = 0;
-static volatile unsigned long long gMonoAddr = 0;
-static volatile unsigned long long gMonoX19 = 0;
-static void MonoFaultHandler(int sig, siginfo_t *si, void *ctx) {
-  gMonoSignal = sig;
-  gMonoAddr = reinterpret_cast<unsigned long long>(si ? si->si_addr : nullptr);
-  ucontext_t *uc = reinterpret_cast<ucontext_t *>(ctx);
-  gMonoPc = uc ? static_cast<unsigned long long>(uc->uc_mcontext.pc) : 0ULL;
-  gMonoX19 = uc ? static_cast<unsigned long long>(uc->uc_mcontext.regs[19]) : 0ULL;
-  siglongjmp(gMonoJump, 1);
-}
-
-static napi_value MonoSmoke(napi_env env, napi_callback_info info) {
-  std::string runtimeDir = GetStringArg(env, info, 0);
-  OH_LOG_INFO(LOG_APP, "monoSmoke: runtimeDir=%{public}s", runtimeDir.c_str());
-
-  struct sigaction sa{};
-  struct sigaction oldSegv{}, oldBus{}, oldIll{};
-  sa.sa_sigaction = MonoFaultHandler;
-  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
-  sigemptyset(&sa.sa_mask);
-  sigaction(SIGSEGV, &sa, &oldSegv);
-  sigaction(SIGBUS, &sa, &oldBus);
-  sigaction(SIGILL, &sa, &oldIll);
-  gMonoSignal = 0; gMonoPc = 0; gMonoAddr = 0;
-
-  std::string stage = "dlopen-mono";
-  std::string err;
-  int ret = -999;
-  bool crashed = false;
-  if (sigsetjmp(gMonoJump, 1) == 0) {
-    OH_LOG_INFO(LOG_APP, "monoSmoke: stage=%{public}s", stage.c_str());
-    void *mono = dlopen((runtimeDir + "/libmonosgen-2.0.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
-    if (!mono) mono = dlopen("libmonosgen-2.0.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!mono) {
-      const char *e = dlerror();
-      err = std::string("dlopen mono: ") + (e ? e : "(null)");
-      OH_LOG_ERROR(LOG_APP, "monoSmoke: %{public}s", err.c_str());
-    } else {
-      stage = "dlopen-host";
-      OH_LOG_INFO(LOG_APP, "monoSmoke: stage=%{public}s", stage.c_str());
-      void *handle = dlopen((runtimeDir + "/libwprhost.so").c_str(), RTLD_NOW | RTLD_LOCAL);
-      if (!handle) handle = dlopen("libwprhost.so", RTLD_NOW | RTLD_LOCAL);
-      if (!handle) {
-        const char *e = dlerror();
-        err = std::string("dlopen host: ") + (e ? e : "(null)");
-        OH_LOG_ERROR(LOG_APP, "monoSmoke: %{public}s", err.c_str());
-      } else {
-        stage = "wpr_hello";
-        using HelloFn = int (*)(const char *);
-        HelloFn fn = reinterpret_cast<HelloFn>(dlsym(handle, "wpr_hello"));
-        if (!fn) {
-          err = "wpr_hello symbol not found";
-        } else {
-          OH_LOG_INFO(LOG_APP, "monoSmoke: invoking wpr_hello");
-          ret = fn(runtimeDir.c_str());
-          OH_LOG_INFO(LOG_APP, "monoSmoke: wpr_hello returned %{public}d", ret);
-        }
-      }
-    }
-  } else {
-    crashed = true;
-  }
-  sigaction(SIGSEGV, &oldSegv, nullptr);
-  sigaction(SIGBUS, &oldBus, nullptr);
-  sigaction(SIGILL, &oldIll, nullptr);
-
-  if (crashed) {
-    char buf[320];
-    Dl_info di;
-    const char *sym = "?";
-    if (gMonoPc && dladdr(reinterpret_cast<void *>(gMonoPc), &di) && di.dli_sname) sym = di.dli_sname;
-    snprintf(buf, sizeof(buf), "signal=%d pc=0x%llx addr=0x%llx sym=%s stage=%s",
-             gMonoSignal, gMonoPc, gMonoAddr, sym, stage.c_str());
-    OH_LOG_ERROR(LOG_APP, "monoSmoke: CRASH %{public}s", buf);
-    return ReturnJson(env, "{\"ok\":false,\"code\":\"NATIVE_CRASH\",\"message\":" + Js(buf) + "}");
-  }
-  if (!err.empty()) {
-    return ReturnJson(env, "{\"ok\":false,\"code\":\"LOAD_FAILED\",\"message\":" + Js(err) + "}");
-  }
-  return ReturnJson(env, "{\"ok\":" + std::string(ret == 42 ? "true" : "false") +
-                         ",\"code\":\"MONO_HELLO\",\"exitCode\":" + std::to_string(ret) + "}");
-}
-
-static napi_value MonoAudit(napi_env env, napi_callback_info info) {
-  void *z = dlopen("libz.so", RTLD_NOW | RTLD_GLOBAL);
-  const char *ze = z ? "" : dlerror();
-  OH_LOG_INFO(LOG_APP, "monoAudit: dlopen(libz.so)=%{public}s err=%{public}s", z ? "OK" : "FAIL", ze ? ze : "");
-  std::string missing;
-  int cnt = 0;
-  for (const char *s : kMonoUndefSyms) {
-    if (!dlsym(RTLD_DEFAULT, s)) {
-      if (cnt < 40) { missing += s; missing += " "; }
-      cnt++;
-    }
-  }
-  OH_LOG_INFO(LOG_APP, "monoAudit: undef=%{public}d missingInDefault=%{public}d list=%{public}s",
-              (int)(sizeof(kMonoUndefSyms) / sizeof(kMonoUndefSyms[0])), cnt, missing.c_str());
-
-  struct sigaction sa{};
-  struct sigaction oldSegv{}, oldBus{}, oldIll{};
-  sa.sa_sigaction = MonoFaultHandler;
-  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
-  sigemptyset(&sa.sa_mask);
-  sigaction(SIGSEGV, &sa, &oldSegv);
-  sigaction(SIGBUS, &sa, &oldBus);
-  sigaction(SIGILL, &sa, &oldIll);
-  gMonoSignal = 0; gMonoPc = 0; gMonoAddr = 0;
-  void *lazy = nullptr;
-  bool crashed = false;
-  if (sigsetjmp(gMonoJump, 1) == 0) {
-    lazy = dlopen("libmonosgen-2.0.so", RTLD_LAZY | RTLD_GLOBAL);
-  } else {
-    crashed = true;
-  }
-  sigaction(SIGSEGV, &oldSegv, nullptr);
-  sigaction(SIGBUS, &oldBus, nullptr);
-  sigaction(SIGILL, &oldIll, nullptr);
-  if (crashed) {
-    char info[256];
-    snprintf(info, sizeof(info), "signal=%d pc=0x%llx addr=0x%llx", gMonoSignal, gMonoPc, gMonoAddr);
-    // Read /proc/self/maps without malloc / dladdr (the loader lock may be held by the faulting dlopen).
-    char line[300] = "";
-    int mfd = open("/proc/self/maps", O_RDONLY);
-    int mfdRes = mfd;
-    size_t total = 0;
-    int hits = 0;
-    if (mfd >= 0) {
-      char chunk[2048];
-      char cur[300];
-      size_t curLen = 0;
-      for (;;) {
-        ssize_t n = read(mfd, chunk, sizeof(chunk));
-        if (n <= 0) break;
-        total += static_cast<size_t>(n);
-        for (ssize_t i = 0; i < n; ++i) {
-          char c = chunk[i];
-          if (c == '\n') {
-            cur[curLen] = '\0';
-            // Parse "start-end perms offset dev inode path" and test whether start <= pc < end.
-            unsigned long long rs = 0, re = 0;
-            size_t k = 0;
-            while (k < curLen && cur[k] != '-' && k < 16) {
-              char h = cur[k++];
-              rs = rs * 16 + (h >= '0' && h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
-            }
-            if (k < curLen && cur[k] == '-') {
-              ++k;
-              while (k < curLen && cur[k] != ' ' && k < 32) {
-                char h = cur[k++];
-                re = re * 16 + (h >= '0' && h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
-              }
-              if (rs <= gMonoPc && gMonoPc < re && line[0] == '\0') {
-                size_t copy = curLen < sizeof(line) - 1 ? curLen : sizeof(line) - 1;
-                memcpy(line, cur, copy);
-                line[copy] = '\0';
-              }
-            }
-            curLen = 0;
-          } else if (curLen < sizeof(cur) - 1) {
-            cur[curLen++] = c;
-          }
-        }
-      }
-      close(mfd);
-    }
-    OH_LOG_ERROR(LOG_APP, "monoAudit: dlopen(libmonosgen) CRASH %{public}s mfd=%{public}d mapsBytes=%{public}d hits=%{public}d map=%{public}s",
-                 info, mfdRes, (int)total, hits, line);
-    // Inspect the dso struct that the loader tripped over (x19).
-    unsigned long long x19 = gMonoX19;
-    if (x19 > 0x10000) {
-      unsigned long long *p = reinterpret_cast<unsigned long long *>(x19);
-      char nameBuf[120];
-      nameBuf[0] = '\0';
-      unsigned long long namePtr = p[1];
-      if (namePtr > 0x10000) {
-        const char *nm = reinterpret_cast<const char *>(namePtr);
-        size_t k = 0;
-        while (k < sizeof(nameBuf) - 1 && nm[k]) { nameBuf[k] = nm[k]; ++k; }
-        nameBuf[k] = '\0';
-      }
-      OH_LOG_ERROR(LOG_APP, "monoAudit: dso x19=0x%{public}llx base=0x%{public}llx name=0x%{public}llx[%{public}s] hash=0x%{public}llx ghash=0x%{public}llx next=0x%{public}llx",
-                   x19, p[0], namePtr, nameBuf, p[13], p[14], p[19]);
-    }
-    return ReturnJson(env, "{\"missing\":" + std::to_string(cnt) + ",\"crash\":true}");
-  }
-  const char *le = lazy ? "" : dlerror();
-  OH_LOG_INFO(LOG_APP, "monoAudit: dlopen(libmonosgen,LAZY)=%{public}s err=%{public}s", lazy ? "OK" : "FAIL", le ? le : "");
-  return ReturnJson(env, "{\"missing\":" + std::to_string(cnt) + ",\"lazy\":" + (lazy ? "true" : "false") + "}");
-}
-
 static napi_value Init(napi_env env, napi_value exports) {
   struct FnDef { const char *name; napi_callback fn; };
   static const FnDef defs[] = {
@@ -947,10 +754,7 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"getInstallState", GetInstallState},
       {"scanWma", ScanWma},
       {"checkRuntime", CheckRuntime},
-      {"jitProbe", JitProbeFn},
       {"launchApp", LaunchApp},
-      {"monoSmoke", MonoSmoke},
-      {"monoAudit", MonoAudit},
   };
   for (const auto &d : defs) {
     napi_value func;

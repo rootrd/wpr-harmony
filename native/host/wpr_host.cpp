@@ -1,6 +1,7 @@
-// WPR HarmonyOS runtime host (M1)
-// Implements the ABI declared by libentry.so:
-//   int wpr_launch(const char *installDir, const char *entryPoint, const char *runtimeDir)
+// WPR HarmonyOS runtime host
+// Exports:
+//   int wpr_launch(installDir, entryPoint, runtimeDir)  -- launch a game (called by libentry)
+//   int wpr_sdl_main(argc, argv)                        -- SDL game-thread entry (called by SDL2 OHOS fork)
 //
 // Responsibilities:
 //   1. Request OHOS JIT capability via prctl(0x6a6974) BEFORE mono_init.
@@ -37,7 +38,7 @@ static void RequestOhosJit() {
   OH_LOG_INFO(LOG_APP, "OHOS JIT capability request: ret=%{public}d", ret);
 }
 
-extern "C" int wpr_launch(const char *installDir, const char *entryPoint,
+extern "C" __attribute__((visibility("default"))) int wpr_launch(const char *installDir, const char *entryPoint,
                           const char *runtimeDir) {
   if (!installDir || !entryPoint || !runtimeDir) return -1;
 
@@ -90,182 +91,6 @@ extern "C" int wpr_launch(const char *installDir, const char *entryPoint,
   mono_jit_cleanup(domain);
   return code;
 }
-
-// M1 smoke test: initialise Mono on OHOS, JIT-compile and run runtimeDir/Hello.exe.
-// Returns the managed Main() result (42 expected), or a negative error code.
-extern "C" int wpr_hello(const char *runtimeDir) {
-  if (!runtimeDir) return -1;
-  RequestOhosJit();
-
-  setenv("MONO_PATH", runtimeDir, 1);
-  mono_config_parse(nullptr);
-  mono_set_assemblies_path(runtimeDir);
-
-  MonoDomain *domain = mono_jit_init_version("WPRTest", "v4.0.30319");
-  if (!domain) {
-    OH_LOG_ERROR(LOG_APP, "wpr_hello: mono_jit_init_version failed");
-    return -2;
-  }
-
-  std::string exe = std::string(runtimeDir) + "/Hello.exe";
-  MonoAssembly *assembly = mono_domain_assembly_open(domain, exe.c_str());
-  if (!assembly) {
-    OH_LOG_ERROR(LOG_APP, "wpr_hello: cannot open %{public}s", exe.c_str());
-    mono_jit_cleanup(domain);
-    return -3;
-  }
-
-  MonoImage *image = mono_assembly_get_image(assembly);
-  MonoMethodDesc *desc = mono_method_desc_new("Program:Main()", 0);
-  MonoMethod *method = mono_method_desc_search_in_image(desc, image);
-  mono_method_desc_free(desc);
-  if (!method) {
-    OH_LOG_ERROR(LOG_APP, "wpr_hello: Hello.Program:Main() not found");
-    mono_jit_cleanup(domain);
-    return -4;
-  }
-
-  MonoObject *exception = nullptr;
-  MonoObject *result = mono_runtime_invoke(method, nullptr, nullptr, &exception);
-  if (exception) {
-    MonoString *msg = mono_object_to_string(exception, nullptr);
-    OH_LOG_ERROR(LOG_APP, "wpr_hello managed exception: %{public}s",
-                 msg ? mono_string_to_utf8(msg) : "(null)");
-    mono_jit_cleanup(domain);
-    return -5;
-  }
-  int code = result ? *(reinterpret_cast<int *>(mono_object_unbox(result))) : 0;
-  OH_LOG_INFO(LOG_APP, "wpr_hello finished, code=%{public}d", code);
-  mono_jit_cleanup(domain);
-  return code;
-}
-
-// ============================================================================
-// M2 step-1 smoke: SDL2 OHOS backend (video + GLES + present)
-// Entry point expected by the SDL2 OHOS fork's sdlAppEntry(): int (int, char**),
-// invoked on SDL's own game thread after ArkTS created the XComponent node.
-// SDL functions are resolved lazily with dlopen/dlsym so libwprhost.so does NOT
-// pull libSDL2.so in at load time (SDL2 must first be loaded by the ArkUI
-// XComponent/N-API path so its plugin can attach to the native XComponent).
-// ============================================================================
-typedef int (*WprSdlInitFn)(unsigned int);
-typedef void (*WprSdlQuitFn)(void);
-typedef const char *(*WprSdlGetErrorFn)(void);
-typedef int (*WprSdlGLSetAttrFn)(int, int);
-typedef void *(*WprSdlCreateWindowFn)(const char *, int, int, int, int, unsigned int);
-typedef void (*WprSdlDestroyWindowFn)(void *);
-typedef void *(*WprSdlGLCreateContextFn)(void *);
-typedef void (*WprSdlGLDeleteContextFn)(void *);
-typedef int (*WprSdlGLSwapWindowFn)(void *);
-typedef void *(*WprSdlGLGetProcAddressFn)(const char *);
-typedef int (*WprSdlPollEventFn)(void *);
-typedef void (*WprSdlDelayFn)(unsigned int);
-
-extern "C" __attribute__((visibility("default"))) int wpr_sdl_smoke(int argc, char **argv) {
-  (void)argc; (void)argv;
-  OH_LOG_INFO(LOG_APP, "wpr_sdl_smoke enter");
-  void *h = dlopen("libSDL2.so", RTLD_NOW | RTLD_GLOBAL);
-  if (!h) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: dlopen(libSDL2.so) failed: %{public}s", dlerror());
-    return -10;
-  }
-  auto pInit = reinterpret_cast<WprSdlInitFn>(dlsym(h, "SDL_Init"));
-  auto pQuit = reinterpret_cast<WprSdlQuitFn>(dlsym(h, "SDL_Quit"));
-  auto pErr = reinterpret_cast<WprSdlGetErrorFn>(dlsym(h, "SDL_GetError"));
-  auto pSetAttr = reinterpret_cast<WprSdlGLSetAttrFn>(dlsym(h, "SDL_GL_SetAttribute"));
-  auto pCreateWin = reinterpret_cast<WprSdlCreateWindowFn>(dlsym(h, "SDL_CreateWindow"));
-  auto pDestroyWin = reinterpret_cast<WprSdlDestroyWindowFn>(dlsym(h, "SDL_DestroyWindow"));
-  auto pCreateCtx = reinterpret_cast<WprSdlGLCreateContextFn>(dlsym(h, "SDL_GL_CreateContext"));
-  auto pDeleteCtx = reinterpret_cast<WprSdlGLDeleteContextFn>(dlsym(h, "SDL_GL_DeleteContext"));
-  auto pSwap = reinterpret_cast<WprSdlGLSwapWindowFn>(dlsym(h, "SDL_GL_SwapWindow"));
-  auto pGetProc = reinterpret_cast<WprSdlGLGetProcAddressFn>(dlsym(h, "SDL_GL_GetProcAddress"));
-  auto pPoll = reinterpret_cast<WprSdlPollEventFn>(dlsym(h, "SDL_PollEvent"));
-  auto pDelay = reinterpret_cast<WprSdlDelayFn>(dlsym(h, "SDL_Delay"));
-  if (!pInit || !pQuit || !pErr || !pSetAttr || !pCreateWin || !pDestroyWin ||
-      !pCreateCtx || !pDeleteCtx || !pSwap || !pGetProc || !pPoll || !pDelay) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: missing SDL symbols in libSDL2.so");
-    return -11;
-  }
-  if (pInit(0x20u /*SDL_INIT_VIDEO*/) != 0) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: SDL_Init(VIDEO) failed: %{public}s", pErr());
-    return -12;
-  }
-  OH_LOG_INFO(LOG_APP, "SDL_Init(VIDEO) OK");
-  // Match FNA3D's forceES3 attribute set (RGBA8, depth24, stencil8, double buffer, ES 3.0)
-  pSetAttr(0 /*RED_SIZE*/, 8);
-  pSetAttr(1 /*GREEN_SIZE*/, 8);
-  pSetAttr(2 /*BLUE_SIZE*/, 8);
-  pSetAttr(3 /*ALPHA_SIZE*/, 8);
-  pSetAttr(5 /*DOUBLEBUFFER*/, 1);
-  pSetAttr(6 /*DEPTH_SIZE*/, 24);
-  pSetAttr(7 /*STENCIL_SIZE*/, 8);
-  pSetAttr(15 /*ACCELERATED_VISUAL*/, 1);
-  pSetAttr(16 /*RETAINED_BACKING*/, 0);
-  pSetAttr(17 /*CONTEXT_MAJOR_VERSION*/, 3);
-  pSetAttr(18 /*CONTEXT_MINOR_VERSION*/, 0);
-  pSetAttr(21 /*CONTEXT_PROFILE_MASK*/, 4 /*PROFILE_ES*/);
-
-  const int kWinW = 800, kWinH = 480;
-  void *win = pCreateWin("WPR SDL Test", 0, 0, kWinW, kWinH, 0x2u /*SDL_WINDOW_OPENGL*/);
-  if (!win) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: SDL_CreateWindow failed: %{public}s", pErr());
-    pQuit();
-    return -13;
-  }
-  void *ctx = pCreateCtx(win);
-  if (!ctx) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: SDL_GL_CreateContext failed: %{public}s", pErr());
-    pDestroyWin(win);
-    pQuit();
-    return -14;
-  }
-  auto glClearColor = reinterpret_cast<void (*)(float, float, float, float)>(pGetProc("glClearColor"));
-  auto glClear = reinterpret_cast<void (*)(unsigned int)>(pGetProc("glClear"));
-  auto glViewport = reinterpret_cast<void (*)(int, int, int, int)>(pGetProc("glViewport"));
-  auto glGetString = reinterpret_cast<const unsigned char *(*)(unsigned int)>(pGetProc("glGetString"));
-  if (!glClearColor || !glClear || !glViewport) {
-    OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: GL proc lookup failed");
-    pDeleteCtx(ctx);
-    pDestroyWin(win);
-    pQuit();
-    return -15;
-  }
-  if (glGetString) {
-    const unsigned char *ver = glGetString(0x1F02 /*GL_VERSION*/);
-    const unsigned char *ren = glGetString(0x1F01 /*GL_RENDERER*/);
-    OH_LOG_INFO(LOG_APP, "GL_VERSION=%{public}s GL_RENDERER=%{public}s",
-                ver ? reinterpret_cast<const char *>(ver) : "(null)",
-                ren ? reinterpret_cast<const char *>(ren) : "(null)");
-  }
-  glViewport(0, 0, kWinW, kWinH);
-  char evbuf[128];
-  for (int i = 0; i < 120; i++) {
-    while (pPoll(evbuf)) {
-    }
-    float t = static_cast<float>(i % 60) / 60.0f;
-    glClearColor(t, 0.25f, 1.0f - t, 1.0f);
-    glClear(0x4000u /*GL_COLOR_BUFFER_BIT*/);
-    pSwap(win);
-    pDelay(33);
-  }
-  OH_LOG_INFO(LOG_APP, "wpr_sdl_main: 120 frames presented OK");
-  {
-    const char *libs[] = {"libFNA3D.so", "libFAudio.so", "libtheorafile.so"};
-    for (const char *n : libs) {
-      void *lh = dlopen(n, RTLD_NOW | RTLD_GLOBAL);
-      if (lh) {
-        OH_LOG_INFO(LOG_APP, "wpr_sdl_main: dlopen(%{public}s)=OK", n);
-      } else {
-        OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: dlopen(%{public}s) FAILED: %{public}s", n, dlerror());
-      }
-    }
-  }
-  pDeleteCtx(ctx);
-  pDestroyWin(win);
-  pQuit();
-  return 0;
-}
-
 
 // ============================================================================
 // M3: real game launch on the SDL game thread
@@ -532,10 +357,11 @@ extern "C" __attribute__((visibility("default"))) int wpr_sdl_main(int argc, cha
   std::string cfgPath = dataRoot + "/launch.cfg";
   std::string cfg = ReadTextFile(cfgPath);
   if (!cfg.empty()) {
-    unlink(cfgPath.c_str());  // one-shot: never let a stale config hijack a later SDL smoke test
+    unlink(cfgPath.c_str());  // one-shot: never let a stale config hijack a later launch
     OH_LOG_INFO(LOG_APP, "wpr_sdl_main: game mode (launch.cfg present)");
     return WprRunGameOnSdlThread(dataRoot, cfg);
   }
-  OH_LOG_INFO(LOG_APP, "wpr_sdl_main: smoke mode (no launch.cfg)");
-  return wpr_sdl_smoke(argc, argv);
+  OH_LOG_ERROR(LOG_APP, "wpr_sdl_main: launch.cfg missing, nothing to run");
+  WriteStatusFile(dataRoot, "ERROR:缺少启动配置（launch.cfg）");
+  return -1;
 }

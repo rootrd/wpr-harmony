@@ -2,9 +2,12 @@
 # Build WPR's own FNA3D + FAudio for HarmonyOS (aarch64-linux-ohos/musl)
 # against the OHOS SDL2 fork (2.26) headers/lib, on the Linux builder (ego).
 set -e
-ROOT=$HOME/wpr-native
-SYSROOT=/home/user/ohos/sysroot
-CC="clang --target=aarch64-linux-ohos --sysroot=$SYSROOT"
+ROOT="${WPR_NATIVE_ROOT:-$HOME/wpr-native}"
+SYSROOT="${SYSROOT:-$HOME/ohos/sysroot}"
+TRIPLE="${TRIPLE:-aarch64-linux-ohos}"
+CC="${CC:-clang}"
+CC="$CC --target=$TRIPLE --sysroot=$SYSROOT"
+STRIP="${STRIP:-llvm-strip}"
 OUT=$ROOT/out
 mkdir -p $OUT $ROOT/obj
 
@@ -40,7 +43,7 @@ for f in \
 done
 $CC -shared -fPIC -Wl,-z,max-page-size=4096 -Wl,-soname,libFNA3D.so \
   $ROOT/obj/fna_*.o -L$ROOT/lib -lSDL2 -lm -o $OUT/libFNA3D.so
-llvm-strip --strip-unneeded $OUT/libFNA3D.so
+$STRIP --strip-unneeded $OUT/libFNA3D.so
 ls -la $OUT/libFNA3D.so
 readelf -dW $OUT/libFNA3D.so | grep -E "NEEDED|SONAME|HASH"
 readelf -lW $OUT/libFNA3D.so | grep -c "LOAD"
@@ -59,7 +62,7 @@ for f in \
 done
 $CC -shared -fPIC -Wl,-z,max-page-size=4096 -Wl,-soname,libFAudio.so \
   $ROOT/obj/fa_*.o -L$ROOT/lib -lSDL2 -lm -o $OUT/libFAudio.so
-llvm-strip --strip-unneeded $OUT/libFAudio.so
+$STRIP --strip-unneeded $OUT/libFAudio.so
 ls -la $OUT/libFAudio.so
 readelf -dW $OUT/libFAudio.so | grep -E "NEEDED|SONAME|HASH"
 readelf -lW $OUT/libFAudio.so | grep -c "LOAD"

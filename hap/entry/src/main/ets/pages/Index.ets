@@ -364,17 +364,6 @@ struct Index {
     this.refreshRuntime();
   }
 
-  private monoTest(): void {
-    try {
-      const audit: string = WprCore.monoAudit();
-      const res: LaunchResult = WprCore.monoSmoke();
-      this.message = res.ok ? `Mono JIT Hello OK (code ${res.exitCode})`
-        : `Mono 测试失败: ${res.code} ${res.message ?? ''} exit=${res.exitCode ?? -999}`;
-    } catch (err) {
-      this.message = 'Mono 测试异常: ' + String(err);
-    }
-  }
-
   private startSdlSession(entryFn: string): boolean {
     try {
       const ctx = getContext(this) as common.UIAbilityContext;
@@ -400,11 +389,6 @@ struct Index {
       this.message = 'SDL 启动异常: ' + String(err);
       return false;
     }
-  }
-
-  private startSdlTest(): void {
-    if (this.sdlActive) return;
-    this.startSdlSession('wpr_sdl_smoke');
   }
 
   private launch(app: InstalledApp): void {

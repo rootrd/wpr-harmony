@@ -398,9 +398,8 @@ export function notifySdlPageHide(): void {
   pauseNativeThread()
 }
 
-// 壳层把游戏库与入口交给 SDL：目前入口用 sdhos_ping 做整链冒烟；
-// TODO(G4): NativeAOT 侧导出 sdhos_main（[UnmanagedCallersOnly]）后改用
-// CommonConstants.GAME_ENTRY 启动真实游戏。
+// 壳层把游戏库与入口交给 SDL：WPR 由 libwprhost.so 的 wpr_sdl_main 在 SDL 线程上
+// 初始化 Mono 并进入 WPR.ApplicationLaunch.Start；索引页按 launch.cfg 传入的入口运行。
 export function notifySdlAboutToAppear(resourceMannagerContext: Context, windowId: number,
     gameLib: string = 'libwprhost.so', gameEntry: string = 'wpr_sdl_main'): void {
   sdlPageContext = resourceMannagerContext as common.UIAbilityContext;
