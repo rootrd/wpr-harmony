@@ -134,6 +134,7 @@ bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp�
 - **不联网**：未声明 `INTERNET` 等网络权限，应用与所运行的游戏不联网；无遥测、统计、崩溃上报或广告 SDK。
 - **数据只在沙箱内**：游戏安装目录位于应用沙箱 `files/wpr/apps/<productId>`，存档写入沙箱内 `IsolatedStorage`，成就/通知/日志位于 `files/wpr`；卸载游戏或卸载应用时删除对应数据。
 - **诊断日志仅本地保存**（`game.log`、`runtime_status.txt` 等），不会自动上传；只有用户主动导出时才离开设备（路线图 E5）。
+- 游戏崩溃或未处理异常会写入沙箱 `wpr/crash.log`（含信号、故障地址、模块偏移 backtrace、设备与应用版本）；下次回到首页提示上次异常，可查看或经系统文件选择器导出，不会自动上传。
 
 ## 已知限制
 
