@@ -1,0 +1,190 @@
+diff --git a/FNA.Core.csproj b/FNA.Core.csproj
+--- a/FNA.Core.csproj
++++ b/FNA.Core.csproj
+@@ -1,6 +1,6 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+ 	<PropertyGroup>
+-		<TargetFrameworks>netstandard2.0;net5.0;net6.0-android</TargetFrameworks>
++		<TargetFramework>netstandard2.0</TargetFramework>
+ 		<Platforms>x64</Platforms>
+ 	</PropertyGroup>
+ 	<PropertyGroup>
+diff --git a/src/FNAPlatform/FNAPlatform.cs b/src/FNAPlatform/FNAPlatform.cs
+--- a/src/FNAPlatform/FNAPlatform.cs
++++ b/src/FNAPlatform/FNAPlatform.cs
+@@ -1,4 +1,4 @@
+-#region License
++﻿#region License
+ /* FNA - XNA4 Reimplementation for Desktop Platforms
+  * Copyright 2009-2022 Ethan Lee and the MonoGame Team
+  *
+@@ -364,6 +364,12 @@
+ 		public delegate bool SupportsOrientationChangesFunc();
+ 		public static readonly SupportsOrientationChangesFunc SupportsOrientationChanges;
+ 
++		// OHOS/WPR: host-driven orientation change (see SDL2_FNAPlatform.RequestOrientationChange).
++		public static void RequestOrientationChange(Game game, DisplayOrientation orientation)
++		{
++			SDL2_FNAPlatform.RequestOrientationChange(game, orientation);
++		}
++
+ 		public delegate bool NeedsPlatformMainLoopFunc();
+ 		public static readonly NeedsPlatformMainLoopFunc NeedsPlatformMainLoop;
+ 
+diff --git a/src/FNAPlatform/SDL2_FNAPlatform.cs b/src/FNAPlatform/SDL2_FNAPlatform.cs
+--- a/src/FNAPlatform/SDL2_FNAPlatform.cs
++++ b/src/FNAPlatform/SDL2_FNAPlatform.cs
+@@ -1,4 +1,4 @@
+-#region License
++﻿#region License
+ /* FNA - XNA4 Reimplementation for Desktop Platforms
+  * Copyright 2009-2022 Ethan Lee and the MonoGame Team
+  *
+@@ -830,6 +830,34 @@
+ 				graphicsAdapter
+ 			);
+ 			window.INTERNAL_OnOrientationChanged();
++		}
++
++		// OHOS/WPR: lets the host emulate a device orientation change (WP7 requested it
++		// via GraphicsDeviceManager). Flipped dimensions, updated window orientation,
++		// device reset and the OrientationChanged event all match the SDL event path.
++		public static void RequestOrientationChange(Game game, DisplayOrientation orientation)
++		{
++			if (game == null)
++			{
++				return;
++			}
++			GraphicsDevice graphicsDevice = game.GraphicsDevice;
++			GameWindow gameWindow = game.Window;
++			if (graphicsDevice == null || gameWindow == null)
++			{
++				return;
++			}
++			FNAWindow window = gameWindow as FNAWindow;
++			if (window == null || window.CurrentOrientation == orientation)
++			{
++				return;
++			}
++			INTERNAL_HandleOrientationChange(
++				orientation,
++				graphicsDevice,
++				graphicsDevice.Adapter,
++				window
++			);
+ 		}
+ 
+ 		public static bool IsMobilePlatform()
+diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
+--- a/src/TitleContainer.cs
++++ b/src/TitleContainer.cs
+@@ -32,19 +32,9 @@
+ 		public static Stream OpenStream(string name)
+ 		{
+ 			string safeName = MonoGame.Utilities.FileHelpers.NormalizeFilePathSeparators(name);
+-
+-#if CASE_SENSITIVITY_HACK
+-			if (Path.IsPathRooted(safeName))
+-			{
+-				safeName = GetCaseName(safeName);
+-			}
+-			safeName = GetCaseName(Path.Combine(TitleLocation.Path, safeName));
+-#endif
+-			if (Path.IsPathRooted(safeName))
+-			{
+-				return File.OpenRead(safeName);
+-			}
+-			return File.OpenRead(Path.Combine(TitleLocation.Path, safeName));
++			string fullPath = Path.IsPathRooted(safeName) ? safeName : Path.Combine(TitleLocation.Path, safeName);
++			fullPath = ResolveCaseInsensitive(fullPath, TitleLocation.Path);
++			return File.OpenRead(fullPath);
+ 		}
+ 
+ 		#endregion
+@@ -54,23 +44,8 @@
+ 		internal static IntPtr ReadToPointer(string name, out IntPtr size)
+ 		{
+ 			string safeName = MonoGame.Utilities.FileHelpers.NormalizeFilePathSeparators(name);
+-
+-#if CASE_SENSITIVITY_HACK
+-			if (Path.IsPathRooted(safeName))
+-			{
+-				safeName = GetCaseName(safeName);
+-			}
+-			safeName = GetCaseName(Path.Combine(TitleLocation.Path, safeName));
+-#endif
+-			string realName;
+-			if (Path.IsPathRooted(safeName))
+-			{
+-				realName = safeName;
+-			}
+-			else
+-			{
+-				realName = Path.Combine(TitleLocation.Path, safeName);
+-			}
++			string realName = Path.IsPathRooted(safeName) ? safeName : Path.Combine(TitleLocation.Path, safeName);
++			realName = ResolveCaseInsensitive(realName, TitleLocation.Path);
+ 			if (!File.Exists(realName))
+ 			{
+ 				throw new FileNotFoundException(realName);
+@@ -134,6 +109,60 @@
+ 		}
+ #endif
+ 
++		// OHOS: the app sandbox forbids enumerating "/", so FNA's CASE_SENSITIVITY_HACK cannot be used as-is.
++		// Resolve missing paths component by component starting from the readable title directory instead.
++		private static string ResolveCaseInsensitive(string fullPath, string baseDir)
++		{
++			if (File.Exists(fullPath) || Directory.Exists(fullPath))
++			{
++				return fullPath;
++			}
++			string rel = fullPath;
++			string root = baseDir;
++			if (Path.IsPathRooted(fullPath))
++			{
++				string prefix = baseDir.TrimEnd('/') + "/";
++				if (fullPath.StartsWith(prefix, StringComparison.Ordinal))
++				{
++					rel = fullPath.Substring(prefix.Length);
++				}
++				else
++				{
++					return fullPath;
++				}
++			}
++			string cur = root;
++			foreach (string part in rel.Split(new char[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries))
++			{
++				string direct = Path.Combine(cur, part);
++				if (File.Exists(direct) || Directory.Exists(direct))
++				{
++					cur = direct;
++					continue;
++				}
++				string found = null;
++				if (Directory.Exists(cur))
++				{
++					foreach (string entry in Directory.GetFileSystemEntries(cur))
++					{
++						if (string.Equals(Path.GetFileName(entry), part, StringComparison.OrdinalIgnoreCase))
++						{
++							found = entry;
++							break;
++						}
++					}
++				}
++				if (found == null)
++				{
++					FNALoggerEXT.LogWarn?.Invoke("TitleContainer: path not found: " + fullPath);
++					return fullPath;
++				}
++				cur = found;
++			}
++			FNALoggerEXT.LogWarn?.Invoke("TitleContainer case fixed: " + fullPath + " -> " + cur);
++			return cur;
++		}
++
+ 		#endregion
+ 	}
+ }

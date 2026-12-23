@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>annotations</Nullable>
+    <AssemblyName>WPR.Launcher</AssemblyName>
+    <RootNamespace>WPR.Launcher</RootNamespace>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <NoWarn>$(NoWarn);CS8632</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../WPR/WPR.csproj" />
+    <ProjectReference Include="../WPR.Common/WPR.Common.csproj" />
+    <ProjectReference Include="../WPR.XnaCompabilityPatch/WPR.XnaCompability.csproj" />
+    <ProjectReference Include="../../fna-src/FNA.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,116 @@
+diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcomponent.cpp
+--- a/src/core/ohos/SDL_ohos_xcomponent.cpp
++++ b/src/core/ohos/SDL_ohos_xcomponent.cpp
+@@ -52,6 +52,7 @@
+ #include <unistd.h>
+ #include <ace/xcomponent/native_interface_xcomponent.h>
+ #include "SDL_ohos_xcomponent.h"
++#include <stdio.h>
+ #include "adapter_c/adapter_c.h"
+ #include "SDL_ohosplugin.h"
+ 
+@@ -59,6 +60,23 @@
+ 
+ static OH_NativeXComponent_Callback callback;
+ static OH_NativeXComponent_MouseEvent_Callback mouseCallback;
++
++/* OHOS fullscreen scaling: remember the real XComponent surface pixel size. SDL keeps the
++ * logical window size requested by the app (FNA backbuffer); FNA3D uses this real surface
++ * size to letterbox/upscale the backbuffer onto the full-screen XComponent. */
++extern "C" {
++uint64_t g_sdlOhosSurfaceW = 0;
++uint64_t g_sdlOhosSurfaceH = 0;
++__attribute__((visibility("default"))) int SDL_OHOS_GetSurfaceSize(int *w, int *h)
++{
++    if (!w || !h || g_sdlOhosSurfaceW == 0 || g_sdlOhosSurfaceH == 0) {
++        return 0;
++    }
++    *w = (int)g_sdlOhosSurfaceW;
++    *h = (int)g_sdlOhosSurfaceH;
++    return 1;
++}
++}
+ 
+ static std::string GetXComponentIdByNative(OH_NativeXComponent *component)
+ {
+@@ -123,6 +141,9 @@
+     OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
+     OH_NativeXComponent_GetXComponentOffset(component, window, &offsetX, &offsetY);
+ 
++    g_sdlOhosSurfaceW = width;
++    g_sdlOhosSurfaceH = height;
++
+     std::string curXComponentId = GetXComponentIdByNative(component);
+     if (curXComponentId.empty()) {
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "get xComponent error");
+@@ -150,7 +171,9 @@
+     double offsetY;
+     OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
+     OH_NativeXComponent_GetXComponentOffset(component, window, &offsetX, &offsetY);
+-    SDL_Log("Xcompent is changeing, xcomponent is %p", component);
++    g_sdlOhosSurfaceW = width;
++    g_sdlOhosSurfaceH = height;
++    SDL_Log("Xcompent is changeing, xcomponent is %p size=%llux%llu", component, (unsigned long long)width, (unsigned long long)height);
+ 
+     SDL_LockMutex(g_ohosPageMutex);
+     SDL_WindowData *data = OhosPluginManager::GetInstance()->GetWindowDataByXComponent(component);
+diff --git a/src/video/ohos/SDL_ohostouch.c b/src/video/ohos/SDL_ohostouch.c
+--- a/src/video/ohos/SDL_ohostouch.c
++++ b/src/video/ohos/SDL_ohostouch.c
+@@ -67,8 +67,26 @@
+ 
+     fingerId = (SDL_FingerID)touchsize->pointerFingerIdIn;
+     if (window->w != 0 && window->h != 0) {
+-        tempX = floor(touchsize->x * FLOOR_HIGHT) / ((float)window->w * FLOOR_HIGHT);
+-        tempY = floor(touchsize->y * FLOOR_HIGHT) / ((float)window->h * FLOOR_HIGHT);
++        extern int SDL_OHOS_GetSurfaceSize(int *w, int *h);
++        int sw = 0, sh = 0;
++        if (SDL_OHOS_GetSurfaceSize(&sw, &sh) && sw > 0 && sh > 0) {
++            /* Raw touch coords are in full-screen surface pixels; map them through the
++             * same aspect-fit letterbox rect FNA3D uses to present the backbuffer. */
++            float scale = SDL_min((float)sw / (float)window->w, (float)sh / (float)window->h);
++            float dstW = window->w * scale;
++            float dstH = window->h * scale;
++            float dstX = ((float)sw - dstW) * 0.5f;
++            float dstY = ((float)sh - dstH) * 0.5f;
++            tempX = ((float)touchsize->x - dstX) / dstW;
++            tempY = ((float)touchsize->y - dstY) / dstH;
++            if (tempX < 0.0f) tempX = 0.0f;
++            if (tempX > 1.0f) tempX = 1.0f;
++            if (tempY < 0.0f) tempY = 0.0f;
++            if (tempY > 1.0f) tempY = 1.0f;
++        } else {
++            tempX = floor(touchsize->x * FLOOR_HIGHT) / ((float)window->w * FLOOR_HIGHT);
++            tempY = floor(touchsize->y * FLOOR_HIGHT) / ((float)window->h * FLOOR_HIGHT);
++        }
+     } else {
+         tempX = 0.0;
+         tempY = 0.0;
+diff --git a/src/video/ohos/SDL_ohoswindow.c b/src/video/ohos/SDL_ohoswindow.c
+--- a/src/video/ohos/SDL_ohoswindow.c
++++ b/src/video/ohos/SDL_ohoswindow.c
+@@ -166,9 +166,8 @@
+ 
+ void OHOS_SetWindowSize(SDL_VideoDevice *thisDevice, SDL_Window *window)
+ {
+-    OHOS_ResizeNode(window->ohosHandle, window->w, window->h);
+-    /* OHOS port: keep the child node pinned to the parent origin — FNA's
+-     * centered-window position would otherwise leave the canvas offset. */
++    /* OHOS: keep the XComponent full-screen; only the SDL logical window size changes. */
++    (void) thisDevice;
+     OHOS_MoveNode(window->ohosHandle, 0, 0);
+ }
+ 
+@@ -213,10 +212,10 @@
+ 
+ static void OHOS_SetRealWindowPosition(SDL_Window *window, SDL_WindowData *windowData)
+ {
++    /* OHOS: the XComponent surface is full-screen, but SDL keeps the logical window size
++     * requested by the app (game backbuffer size). FNA3D letterboxes onto the surface. */
+     window->x = windowData->x;
+     window->y = windowData->y;
+-    window->w = windowData->width;
+-    window->h = windowData->height;
+ }
+ 
+ int OHOS_CreateWindowFrom(SDL_VideoDevice *thisDevice, SDL_Window *window, const void *data)

@@ -1,0 +1,141 @@
+# WPR for HarmonyOS（WP7/8 XNA 游戏运行器 · 鸿蒙移植）
+
+把 [8212369/WPR](https://github.com/8212369/WPR)（Windows Phone 7/8 XNA 游戏运行器）移植到 **HarmonyOS API 26（arm64）** 的平板/手机上，以原生 Mono（JIT）+ 原生图形/音频栈直接在 ArkTS 应用内运行真实的 WP7/8 XAP 游戏。
+
+- 目标设备：HUAWEI MatePad Air（2800×1840，Maleoon 920，GLES 3.2），包名 `com.rootrd.wpr`
+- 验证游戏：**Bejeweled LIVE**（PopCap，WP7 XNA，已解密 XAP，46 MB）——导入 → 列表 → 启动 → 主菜单 → PLAY → CLASSIC → 8×8 宝石盘可实际操作
+- 仓库不包含任何第三方游戏本体资源；`testgame/` 为自建 XNA 冒烟游戏（`SoundEffect` + `SpriteBatch`）
+
+![menu](docs/screenshots/menu.jpeg)
+
+## 功能特性
+
+| 能力 | 说明 |
+|---|---|
+| XAP 导入 | ZIP 中央目录解析 + zlib 流式解压、`WMAppManifest.xml` / `AppManifest.xaml` 解析、图标（PNG）读取缓存、WMA 音频扫描、导入/安装进度 |
+| IL 兼容补丁 | 首启用 Mono.Cecil 将 `Microsoft.Xna.Framework.*` / `System.Windows` / `IsolatedStorage` / `Media` 等重定向到 WPR 兼容程序集（`.wpr_patched` 标记） |
+| 运行时 | 原生 **Mono 6.12**（`prctl(0x6a6974)` 解锁 OHOS JIT，`bti c` landing pad）执行游戏 IL；`libmono-native.so` 提供 `System.Native` |
+| 图形 | 自建 **SDL2 OHOS fork** + **FNA3D**（OpenGL ES 3.2 / MojoShader）：XNA `SpriteBatch`、RenderTarget、Surface、Shader |
+| 全屏等比缩放 | FNA3D `SwapBuffers` 按 XComponent surface 实际像素（`SDL_OHOS_GetSurfaceSize`）做 aspect-fit letterbox/pillarbox；SDL 层把触控坐标反变换回游戏逻辑窗口 |
+| 方向切换 | 宿主未提供方向回调时，WPR 调用 FNA `FNAPlatform.RequestOrientationChange(game, orientation)` 完成 SDK 等价的方向切换（翻转后缓冲尺寸 → 更新 `GameWindow.CurrentOrientation` → `Reset` → 触发 `OrientationChanged`），游戏据此切换界面横竖屏布局 |
+| 音频 | **FAudio** + **theorafile**；启动前用 `libwprconv.so`（极简 FFmpeg）把游戏 WMA 音乐就地转成 OGG |
+| 沙箱 | `IsolatedStorageFile` / `IsolatedStorageFileStream` 由 `WPR.WindowsCompability` 实现；`HOME`/`XDG_*` 指向应用沙箱 `files/wpr/` |
+| 体验 | 游戏图标、运行状态文件（`runtime_status.txt`：`STARTING/RUNNING/EXITED/ERROR:分类提示`）、成就解锁 `notifications.jsonl` → ArkUI toast、错误分类提示 |
+| 内置运行时 | 托管运行时（WPR 适配 DLL + Mono BCL/Facades，154+134 个文件，约 46 MB）随 HAP `rawfile/wpr_runtime` 内置，首次启动或 `RUNTIME_PAYLOAD_VERSION` 变化时解包到 `files/wpr/runtime` |
+
+## 目录结构
+
+```
+hap/                  HarmonyOS 工程（ArkTS + NAPI C++，API 26）
+  entry/src/main/cpp/         libentry.so：XAP 解析/解压/安装（wpr_core.cpp, zip_reader.cpp）
+  entry/src/main/ets/         ArkTS 壳（Index.ets 页面、WprCore.ets 桥接、SDP/SDL 适配 service/）
+  entry/libs/arm64-v8a/       预编译原生库（见下）
+  entry/src/main/resources/rawfile/wpr_runtime/  托管运行时负载（解包到沙箱）
+  build-profile.json5         已移除签名配置（signingConfigs: []），构建前请填回自己的签名
+managed/Core/            WPR 托管层适配源码（netstandard2.0：WPR.Launcher / WPR / XnaCompabilityPatch / GamerServices / …）
+managed/fna-src-patched/ 修改过的 FNA 源文件（FNAPlatform.cs, SDL2_FNAPlatform.cs）
+patches/fna-ohos.patch   FNA 相对上游的补丁（方向接口 + TitleContainer 大小写不敏感查找 + netstandard2.0 工程）
+patches/sdl2-ohos.patch  SDL2 OHOS fork 相对基线的补丁（surface 尺寸导出、触控反变换、窗口保持全屏）
+patches/fna3d-ohos.patch FNA3D 相对上游的补丁（aspect-fit 呈现、faux backbuffer 尺寸变化重建）
+native/host/             libwprhost.so 宿主（Mono 嵌入 + SDL 线程 + WMA 预转换 + stdout 日志 tee）
+native/build-mono-ohos.sh     Mono 6.12 OHOS 交叉编译脚本
+native/build-fna-ohos.sh      FNA3D + FAudio OHOS 交叉编译脚本
+native/wpr_conv.c             libwprconv.so 源码（FFmpeg WMA→OGG）
+testgame/                自建 XNA 冒烟测试游戏源码
+docs/screenshots/        真机截图
+```
+
+### 原生库（`hap/entry/libs/arm64-v8a/`）
+
+| 库 | 来源 |
+|---|---|
+| `libSDL2.so` | SDL 2.26 的 OHOS 后端 fork（XComponent/EGL、OHAudio、手柄、触摸/键盘注入）+ `patches/sdl2-ohos.patch` |
+| `libFNA3D.so` / `libFAudio.so` | 由 WPR 的 FNA3D/FAudio/MojoShader 源交叉编译（`native/build-fna-ohos.sh` + `patches/fna3d-ohos.patch`） |
+| `libmonosgen-2.0.so` | Mono 6.12 运行时（`native/build-mono-ohos.sh`，含 musl/BTI/JIT 适配） |
+| `libmono-native.so` | corefx `System.Native` 的 OHOS 构建 |
+| `libtheorafile.so` / `libz.so` | 音频解码 / zlib |
+| `libwprconv.so` | 极简 FFmpeg 6.1.1（asf demuxer + wmav1/2/wmapro decoder + vorbis encoder + ogg muxer）静态链接 |
+| `libwprhost.so` | `native/host/wpr_host.cpp` 构建 |
+| `libentry.so` | 应用 NAPI 模块（由 HAP 构建生成） |
+
+## 构建 HAP
+
+前置：DevEco Studio（HarmonyOS SDK API 26，含 `hdc`/`toolchains`）、JDK 21+（本机用 JDK 25）、Node（DevEco 自带）。
+
+1. 在 `hap/build-profile.json5` 中填入自己的签名配置（`signingConfigs`），或使用 DevEco Studio 自动签名：
+   ```jsonc
+   "signingConfigs": [{
+     "name": "default", "type": "HarmonyOS",
+     "material": { "certpath": "...", "storePassword": "...", "keyAlias": "...",
+                   "keyPassword": "...", "profile": "...", "signAlg": "SHA256withECDSA", "storeFile": "..." }
+   }]
+   ```
+2. 命令行构建：
+   ```bash
+   export PATH="/path/to/jdk/bin:/path/to/DevEco/tools/node:$PATH"
+   cd hap
+   /path/to/DevEco/tools/hvigor/bin/hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+   # 产物：hap/entry/build/default/outputs/default/entry-default-signed.hap
+   ```
+3. 安装到设备（需开启开发者模式与 USB 调试）：
+   ```bash
+   hdc install -r entry-default-signed.hap
+   hdc shell aa start -a EntryAbility -b com.rootrd.wpr
+   ```
+
+### 修改托管层（`managed/`）后
+
+托管 DLL 从 `rawfile/wpr_runtime` 解包到沙箱，**修改后必须同时**：
+1. 将新 DLL 复制到 `hap/entry/src/main/resources/rawfile/wpr_runtime/`；
+2. 提升 `hap/entry/src/main/ets/entryability/EntryAbility.ets` 中的 `RUNTIME_PAYLOAD_VERSION`（否则设备端不会重新解包）。
+
+### 重新编译原生组件
+
+- FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。
+- Mono：`native/build-mono-ohos.sh`（Mono 6.12 源码 + syroot；注意 OHOS musl 加载器要求库同时带 `DT_GNU_HASH` 与 `DT_HASH`，链接需 `-Wl,-z,max-page-size=4096`，SONAME 需为 `libmonosgen-2.0.so` 而不是 `.so.1`）。
+- FNA：在 `managed/fna-src-patched/` 的基础上应用 `patches/fna-ohos.patch`（或直接取上游 FNA 源码打补丁），`dotnet build FNA.Core.csproj -c Release`（netstandard2.0）。
+- SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建。
+- WPR 托管层：`dotnet build managed/Core/WPR.Launcher/WPR.Launcher.csproj -c Release`（netstandard2.0）。
+
+### 运行时负载来源
+
+`hap/entry/src/main/resources/rawfile/wpr_runtime/` 由 WPR 适配程序集（`managed/Core` 各工程输出）与 Mono 4.5 BCL/Facades 组成。若需从零生成：准备 Mono 的 netstandard/4.5 BCL 与 `Facades/`，与编译好的 WPR.*.dll 一并放入该目录。
+
+## 使用
+
+1. 安装并启动应用，首页显示运行时就绪状态与应用列表。
+2. 点「导入 XAP」，选择已解密的 WP7/8 XAP（系统文件选择器）。
+3. 确认解析结果（名称/版本/入口/文件数/大小），等待安装完成（列表出现图标）。
+4. 点「启动」进入游戏（应用内 XComponent 全屏呈现；触控映射到游戏 480×800/800×480 逻辑窗口）。
+5. 返回应用列表可「卸载」游戏目录。
+
+## 已知限制
+
+- 目前仅适配 XNA（非 Silverlight）游戏，需要已解密 XAP（商城 DRM 加密包无法导入）。
+- 仅 arm64-v8a；GLES 3.0+ 必需（FNA3D OpenGL 驱动）。
+- 屏幕为固定全屏 surface + 游戏后缓冲等比居中（不旋转物理屏幕）；游戏逻辑按横/竖屏自行绘制由方向事件驱动。
+- WMA 音乐为首次启动时就地转换（数秒~20 秒），之后直接启动。
+- 成就以 JSONL 通知 + toast 呈现；无在线成就/商店/联网服务。
+- 字体/输入法软键盘、震动、传感器等 WP 特定能力未完整实现。
+
+## 许可与第三方组件
+
+本项目自有代码（ArkTS 壳、NAPI 安装器、WPR 适配层、宿主、脚本）以 MIT 许可发布。随附或依赖的第三方组件及其许可：
+
+| 组件 | 许可 | 说明 |
+|---|---|---|
+| WPR | 见上游 [8212369/WPR](https://github.com/8212369/WPR) | 运行器托管层基线 |
+| FNA / FNA3D / FAudio / MojoShader | MS-PL / zlib | 图形音频运行时（含修改补丁，已标注） |
+| SDL2 | zlib | OHOS fork（含修改补丁） |
+| Mono | MIT / LGPL（部分库） | 6.12 运行时与 BCL/Facades |
+| FFmpeg 6.1.1 | **LGPL-2.1+** | 仅 `libwprconv.so` 静态链接极简配置（asf demuxer、wmav1/2/wmapro 解码、vorbis 编码、ogg 封装），动态加载、可独立替换；源码 `native/wpr_conv.c`，按 LGPL 提供重链接说明：以相同配置构建 FFmpeg 后与 `wpr_conv.c` 链接为 `libwprconv.so` 即可 |
+| theorafile / libogg / libvorbis | zlib/BSD | OGG 解码 |
+| zlib | zlib | |
+| Mono.Cecil / Newtonsoft.Json | MIT | IL 补丁 / JSON（若随负载分发） |
+
+若你需要完全符合 LGPL 的 FFmpeg 重链接材料，请按 `native/wpr_conv.c` 与 FFmpeg 6.1.1 官方源码自行构建（配置：`--disable-everything --disable-programs --disable-asm --disable-network`，启用 `asf` demuxer、`wmav1/wmav2/wmapro` decoder、`vorbis` encoder、`ogg` muxer、`avformat/avcodec/avutil/swresample`）。
+
+## 致谢
+
+- [8212369/WPR](https://github.com/8212369/WPR)、[FNA](https://github.com/FNA-XNA/FNA)、[SDL](https://github.com/libsdl-org/SDL)、[Mono](https://github.com/mono/mono)、[FFmpeg](https://ffmpeg.org/)
+- HarmonyOS SDL2 OHOS 后端及此前社区移植经验

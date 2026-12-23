@@ -1,0 +1,143 @@
+diff --git a/src/FNA3D_Driver_OpenGL.c b/src/FNA3D_Driver_OpenGL.c
+index 1aef9eb..18d13b9 100644
+--- a/src/FNA3D_Driver_OpenGL.c
++++ b/src/FNA3D_Driver_OpenGL.c
+@@ -31,6 +31,21 @@
+ 
+ #include <SDL.h>
+ 
++/* OHOS fullscreen presentation: real XComponent surface pixel size from the SDL2 OHOS
++ * backend (weak symbol; falls back to the SDL drawable size on other platforms). */
++extern int SDL_OHOS_GetSurfaceSize(int *w, int *h) __attribute__((weak));
++
++static void OPENGL_MinGetPresentSize(void *windowHandle, int32_t *outW, int32_t *outH)
++{
++    int sw = 0, sh = 0;
++    if (SDL_OHOS_GetSurfaceSize != NULL && SDL_OHOS_GetSurfaceSize(&sw, &sh) && sw > 0 && sh > 0) {
++        *outW = sw;
++        *outH = sh;
++        return;
++    }
++    SDL_GL_GetDrawableSize((SDL_Window*) windowHandle, outW, outH);
++}
++
+ /* We only use this to detect UIKit, for backbuffer creation */
+ #ifdef SDL_VIDEO_DRIVER_UIKIT
+ #include <SDL_syswm.h>
+@@ -1288,6 +1303,7 @@ static inline void DisposeResources(OpenGLRenderer *renderer)
+ 	#undef DISPOSE
+ }
+ 
++
+ static void OPENGL_SwapBuffers(
+ 	FNA3D_Renderer *driverData,
+ 	FNA3D_Rect *sourceRectangle,
+@@ -1296,8 +1312,11 @@ static void OPENGL_SwapBuffers(
+ ) {
+ 	int32_t srcX, srcY, srcW, srcH;
+ 	int32_t dstX, dstY, dstW, dstH;
++	int32_t winW = 0, winH = 0;
+ 	OpenGLRenderer *renderer = (OpenGLRenderer*) driverData;
+ 
++	OPENGL_MinGetPresentSize(overrideWindowHandle, &winW, &winH);
++
+ 	/* Only the faux-backbuffer supports presenting
+ 	 * specific regions given to Present().
+ 	 * -flibit
+@@ -1327,13 +1346,32 @@ static void OPENGL_SwapBuffers(
+ 		}
+ 		else
+ 		{
+-			dstX = 0;
+-			dstY = 0;
+-			SDL_GL_GetDrawableSize(
+-				(SDL_Window*) overrideWindowHandle,
+-				&dstW,
+-				&dstH
+-			);
++			/* OHOS: aspect-fit the backbuffer onto the full-screen surface (letterbox/pillarbox). */
++			if (winW > 0 && winH > 0 && srcW > 0 && srcH > 0)
++			{
++				int64_t fitW = (int64_t) winH * srcW / srcH;
++				if (fitW <= winW)
++				{
++					dstW = (int32_t) fitW;
++					dstH = winH;
++					dstX = (winW - dstW) / 2;
++					dstY = 0;
++				}
++				else
++				{
++					dstW = winW;
++					dstH = (int32_t) ((int64_t) winW * srcH / srcW);
++					dstX = 0;
++					dstY = (winH - dstH) / 2;
++				}
++			}
++			else
++			{
++				dstX = 0;
++				dstY = 0;
++				dstW = winW;
++				dstH = winH;
++			}
+ 		}
+ 
+ 		if (renderer->scissorTestEnable)
+@@ -1402,8 +1440,8 @@ static void OPENGL_SwapBuffers(
+ 		BindDrawFramebuffer(renderer, renderer->realBackbufferFBO);
+ 
+ 		renderer->glBlitFramebuffer(
+-			srcX, srcY, srcW, srcH,
+-			dstX, dstY, dstW, dstH,
++			srcX, srcY, srcX + srcW, srcY + srcH,
++			dstX, dstY, dstX + dstW, dstY + dstH,
+ 			GL_COLOR_BUFFER_BIT,
+ 			renderer->backbufferScaleMode
+ 		);
+@@ -2848,18 +2886,24 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ ) {
+ 	int32_t useFauxBackbuffer;
+ 	int32_t drawX, drawY;
+-	SDL_GL_GetDrawableSize(
+-		(SDL_Window*) parameters->deviceWindowHandle,
+-		&drawX,
+-		&drawY
+-	);
++	OPENGL_MinGetPresentSize(parameters->deviceWindowHandle, &drawX, &drawY);
+ 	useFauxBackbuffer = (	drawX != parameters->backBufferWidth ||
+ 				drawY != parameters->backBufferHeight	);
+ 	useFauxBackbuffer = (	useFauxBackbuffer ||
+ 				(parameters->multiSampleCount > 0)	);
+-
+ 	if (useFauxBackbuffer)
+ 	{
++		/* OHOS: the resize path below assumes the faux FBO is still bound and leaves the
++		 * renderbuffers at the old size when it is not; recreate from scratch on resize. */
++		if (	renderer->backbuffer != NULL &&
++			renderer->backbuffer->type == BACKBUFFER_TYPE_OPENGL &&
++			(	renderer->backbuffer->width != parameters->backBufferWidth ||
++				renderer->backbuffer->height != parameters->backBufferHeight	)	)
++		{
++			OPENGL_INTERNAL_DisposeBackbuffer(renderer);
++			SDL_free(renderer->backbuffer);
++			renderer->backbuffer = NULL;
++		}
+ 		if (	renderer->backbuffer == NULL ||
+ 			renderer->backbuffer->type == BACKBUFFER_TYPE_NULL	)
+ 		{
+@@ -3014,13 +3058,7 @@ static void OPENGL_INTERNAL_CreateBackbuffer(
+ 				renderer->backbuffer->opengl.texture = 0;
+ 			}
+ 
+-			if (renderer->renderTargetBound)
+-			{
+-				renderer->glBindFramebuffer(
+-					GL_FRAMEBUFFER,
+-					renderer->backbuffer->opengl.handle
+-				);
+-			}
++			BindFramebuffer(renderer, renderer->backbuffer->opengl.handle);
+ 
+ 			/* Detach color attachment */
+ 			renderer->glFramebufferRenderbuffer(

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Deployment xmlns="http://schemas.microsoft.com/windowsphone/2011/10/Deployment">
+  <App ProductID="{11111111-2222-3333-4444-555555555555}" Title="WPR TestGame" RuntimeType="XNA" Version="1.0.0.0" Genre="Apps/Games" Author="WPRTest" Publisher="WPRTest" Description="WPR HarmonyOS end-to-end test game">
+  </App>
+</Deployment>

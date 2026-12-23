@@ -1,0 +1,861 @@
+import promptAction from '@ohos.promptAction';
+import {
+  WprCore, InstalledApp, Manifest, ParseResult, InstallResult, InstallState,
+  RuntimeReport, LaunchResult
+} from '../common/WprCore';
+import common from '@ohos.app.ability.common';
+import fileIo from '@ohos.file.fs';
+import image from '@ohos.multimedia.image';
+import window from '@ohos.window';
+import { UIContext } from '@ohos.arkui.UIContext';
+import { addRootNode } from '../service/adapter_c/utils/AdapterTs';
+import { NodeParams, NodeType, ViewNodeController } from '../service/adapter_c/common/Node';
+import { XComponentModel } from '../service/adapter_c/common/ComponentModel';
+import { notifySdlAboutToAppear } from '../service/SdlModule';
+
+interface NotifPayload {
+  type?: string;
+  key?: string;
+  name?: string;
+  score?: number;
+  description?: string;
+}
+
+interface AchToastItem {
+  name: string;
+  score: number;
+  description: string;
+}
+
+@Entry
+@Component
+struct Index {
+  @State private apps: InstalledApp[] = [];
+  @State private runtime: RuntimeReport | null = null;
+  @State private pending: ParseResult | null = null;
+  @State private pendingPath: string = '';
+  @State private showRuntime: boolean = false;
+  @State private showLaunchInfo: LaunchResult | null = null;
+  @State private busy: boolean = false;
+  @State private message: string = '';
+  @State private sdlActive: boolean = false;
+  @State private rootNodeController: ViewNodeController | null = null;
+  @State private iconMap: Map<string, image.PixelMap> = new Map();
+  @State private installing: boolean = false;
+  @State private installCur: number = 0;
+  @State private installTotal: number = 0;
+  @State private installPhase: string = '';
+  @State private achToast: AchToastItem | null = null;
+  private sdlWindowId: number = 0;
+  private installTimer: number = -1;
+  private gameTimer: number = -1;
+  private achTimer: number = -1;
+  private notifLinesSeen: number = 0;
+  private achQueue: AchToastItem[] = [];
+
+  aboutToAppear(): void {
+    WprCore.ensureDirs();
+    this.apps = WprCore.loadApps();
+    this.refreshRuntime();
+    this.loadAllIcons();
+  }
+
+  private refreshRuntime(): void {
+    try {
+      this.runtime = WprCore.runtimeReport();
+    } catch (err) {
+      this.message = '原生核心加载失败: libentry.so';
+    }
+  }
+
+  private async importXap(): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const path = await WprCore.pickXap();
+      if (path.length === 0) {
+        this.busy = false;
+        return;
+      }
+      const parsed = WprCore.parseXap(path);
+      if (!parsed.ok) {
+        this.message = '无法导入：' + WprCore.describeError(parsed.code, parsed.error);
+        this.busy = false;
+        return;
+      }
+      this.pendingPath = path;
+      this.pending = parsed;
+    } catch (err) {
+      this.message = '导入失败: ' + String(err);
+    }
+    this.busy = false;
+  }
+
+  private phaseLabel(phase: string): string {
+    if (phase === 'extract') return '正在解压游戏文件';
+    if (phase === 'scan') return '正在扫描音频资源';
+    return '正在完成安装';
+  }
+
+  private confirmInstall(): void {
+    if (!this.pending || this.installing) return;
+    const m: Manifest = this.pending.manifest;
+    const xapPath = this.pendingPath;
+    this.pending = null;
+    let st: InstallState;
+    try {
+      st = WprCore.startInstall(xapPath, m.productId);
+    } catch (err) {
+      this.message = '安装失败: ' + String(err);
+      return;
+    }
+    if (st.done && !st.ok) {
+      const r = st.result;
+      this.message = '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
+      return;
+    }
+    this.installing = true;
+    this.installCur = st.current;
+    this.installTotal = st.total;
+    this.installPhase = this.phaseLabel(st.phase);
+    if (this.installTimer >= 0) {
+      clearInterval(this.installTimer);
+    }
+    this.installTimer = setInterval(() => {
+      this.pollInstall();
+    }, 120);
+  }
+
+  private pollInstall(): void {
+    let st: InstallState;
+    try {
+      st = WprCore.installState();
+    } catch (err) {
+      return;
+    }
+    this.installCur = st.current;
+    if (st.total > 0) {
+      this.installTotal = st.total;
+    }
+    this.installPhase = this.phaseLabel(st.phase);
+    if (!st.done) return;
+    if (this.installTimer >= 0) {
+      clearInterval(this.installTimer);
+      this.installTimer = -1;
+    }
+    this.installing = false;
+    const r = st.result;
+    if (!st.ok || !r || !r.ok || !r.manifest) {
+      this.message = '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
+      return;
+    }
+    this.finalizeInstall(r.manifest, r.extracted ?? 0, r.wmaCount ?? 0);
+  }
+
+  private finalizeInstall(im: Manifest, extracted: number, wmaCount: number): void {
+    const entry: InstalledApp = {
+      productId: im.productId,
+      title: im.title || '未命名应用',
+      version: im.version,
+      author: im.author,
+      publisher: im.publisher,
+      description: im.description,
+      runtimeType: im.runtimeType,
+      iconPath: im.iconPath,
+      entryPointAssembly: im.entryPointAssembly,
+      entryPointType: im.entryPointType,
+      installDir: WprCore.appsDir() + '/' + im.productId,
+      installedTime: new Date().toISOString(),
+      patchedVersion: 0,
+      wmaCount: wmaCount,
+      assemblyParts: im.assemblyParts
+    };
+    const next = this.apps.filter((a: InstalledApp) => a.productId !== entry.productId);
+    next.unshift(entry);
+    this.apps = next;
+    WprCore.saveApps(next);
+    this.message = `已安装 ${entry.title}（${extracted} 个文件${wmaCount > 0 ? '，' + wmaCount + ' 个 WMA' : ''}）`;
+    this.loadIcon(entry);
+  }
+
+  private uninstall(app: InstalledApp): void {
+    WprCore.removeRecursive(app.installDir);
+    const next = this.apps.filter((a: InstalledApp) => a.productId !== app.productId);
+    this.apps = next;
+    WprCore.saveApps(next);
+    if (this.iconMap.has(app.productId)) {
+      const old = this.iconMap.get(app.productId);
+      const map = new Map<string, image.PixelMap>();
+      this.iconMap.forEach((v: image.PixelMap, k: string) => {
+        if (k !== app.productId) map.set(k, v);
+      });
+      this.iconMap = map;
+      if (old != null) {
+        old.release();
+      }
+    }
+    this.message = '已卸载 ' + app.title;
+  }
+
+  // ---------------------------------------------------------------- icons
+
+  private iconFile(app: InstalledApp): string {
+    const raw = (app.iconPath ?? '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (raw.length === 0) return '';
+    return app.installDir + '/' + raw;
+  }
+
+  private loadIcon(app: InstalledApp): void {
+    try {
+      const full = this.iconFile(app);
+      if (full.length === 0 || !fileIo.accessSync(full)) return;
+      const file = fileIo.openSync(full, fileIo.OpenMode.READ_ONLY);
+      let src: image.ImageSource | null = null;
+      try {
+        src = image.createImageSource(file.fd);
+        const opts: image.DecodingOptions = { desiredSize: { width: 128, height: 128 } };
+        const pm = src.createPixelMapSync(opts);
+        const next = new Map<string, image.PixelMap>();
+        this.iconMap.forEach((v: image.PixelMap, k: string) => {
+          if (k !== app.productId) next.set(k, v);
+        });
+        next.set(app.productId, pm);
+        this.iconMap = next;
+      } finally {
+        if (src != null) {
+          src.release();
+        }
+        fileIo.closeSync(file);
+      }
+    } catch (err) {
+      // keep the initial-letter placeholder when the icon cannot be decoded
+    }
+  }
+
+  private loadAllIcons(): void {
+    for (const app of this.apps) {
+      this.loadIcon(app);
+    }
+  }
+
+  // ------------------------------------------------- runtime status / notifications
+
+  private readTextFile(path: string): string {
+    try {
+      if (!fileIo.accessSync(path)) return '';
+      return fileIo.readTextSync(path);
+    } catch (err) {
+      return '';
+    }
+  }
+
+  private writeTextFile(path: string, text: string): void {
+    const fd = fileIo.openSync(path,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+    try {
+      fileIo.writeSync(fd.fd, text);
+    } finally {
+      fileIo.closeSync(fd);
+    }
+  }
+
+  private stopGamePolling(): void {
+    if (this.gameTimer >= 0) {
+      clearInterval(this.gameTimer);
+      this.gameTimer = -1;
+    }
+  }
+
+  private resetLaunchState(): void {
+    this.stopGamePolling();
+    this.notifLinesSeen = 0;
+    this.achQueue = [];
+    this.achToast = null;
+    if (this.achTimer >= 0) {
+      clearTimeout(this.achTimer);
+      this.achTimer = -1;
+    }
+    try {
+      this.writeTextFile(WprCore.runtimeStatusPath(), 'STARTING');
+      this.writeTextFile(WprCore.notificationsPath(), '');
+    } catch (err) {
+      // non-fatal: host/managed side rewrites both files
+    }
+  }
+
+  private startGamePolling(): void {
+    this.stopGamePolling();
+    this.gameTimer = setInterval(() => {
+      this.pollGame();
+    }, 400);
+  }
+
+  private pollGame(): void {
+    if (!this.sdlActive) return;
+    const status = this.readTextFile(WprCore.runtimeStatusPath()).trim();
+    if (status.startsWith('ERROR:')) {
+      const msg = status.substring(6).trim();
+      this.handleGameExit();
+      this.message = '';
+      this.showLaunchInfo = {
+        ok: false,
+        code: 'GAME_ERROR',
+        message: msg.length > 0 ? msg : '游戏启动失败'
+      };
+      return;
+    }
+    if (status.startsWith('EXITED')) {
+      this.handleGameExit();
+      this.message = '游戏已退出';
+      return;
+    }
+    this.pollNotifications();
+  }
+
+  private pollNotifications(): void {
+    const raw = this.readTextFile(WprCore.notificationsPath());
+    if (raw.length === 0) return;
+    const lines = raw.split('\n');
+    for (let i = this.notifLinesSeen; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.length === 0) continue;
+      // Wait for the trailing newline so a partially flushed JSON line is never parsed.
+      if (i === lines.length - 1 && !raw.endsWith('\n')) break;
+      this.notifLinesSeen = i + 1;
+      try {
+        const obj = JSON.parse(line) as NotifPayload;
+        if (obj.type !== undefined && obj.type !== 'achievement') continue;
+        const name = (obj.name !== undefined && obj.name.length > 0) ? obj.name
+          : ((obj.key !== undefined && obj.key.length > 0) ? obj.key : '成就');
+        this.achQueue.push({
+          name: name,
+          score: typeof obj.score === 'number' ? obj.score : 0,
+          description: obj.description ?? ''
+        });
+      } catch (err) {
+        // ignore malformed line
+      }
+    }
+    this.pumpAchievementToast();
+  }
+
+  private pumpAchievementToast(): void {
+    if (this.achToast != null || this.achQueue.length === 0) return;
+    this.achToast = this.achQueue.shift() ?? null;
+    if (this.achToast == null) return;
+    if (this.achTimer >= 0) clearTimeout(this.achTimer);
+    this.achTimer = setTimeout(() => {
+      this.achToast = null;
+      this.achTimer = -1;
+      this.pumpAchievementToast();
+    }, 3600);
+  }
+
+  private handleGameExit(): void {
+    this.stopGamePolling();
+    if (this.achTimer >= 0) {
+      clearTimeout(this.achTimer);
+      this.achTimer = -1;
+    }
+    this.achToast = null;
+    this.achQueue = [];
+    this.sdlActive = false;
+    this.rootNodeController = null;
+    this.refreshRuntime();
+  }
+
+  private monoTest(): void {
+    try {
+      const audit: string = WprCore.monoAudit();
+      const res: LaunchResult = WprCore.monoSmoke();
+      this.message = res.ok ? `Mono JIT Hello OK (code ${res.exitCode})`
+        : `Mono 测试失败: ${res.code} ${res.message ?? ''} exit=${res.exitCode ?? -999}`;
+    } catch (err) {
+      this.message = 'Mono 测试异常: ' + String(err);
+    }
+  }
+
+  private startSdlSession(entryFn: string): boolean {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      window.getLastWindow(ctx).then((win: window.Window) => {
+        const wid = win.getWindowProperties().id;
+        this.sdlWindowId = wid;
+        const model = new XComponentModel(wid.toString(), XComponentType.SURFACE, 'SDL2');
+        const nodeParams = new NodeParams(0, 0, '100%', '100%', NodeType.XComponent, model);
+        this.rootNodeController = addRootNode(wid, this.getUIContext() as UIContext, nodeParams);
+        this.sdlActive = true;
+        setTimeout(() => {
+          try {
+            notifySdlAboutToAppear(ctx, wid, 'libwprhost.so', entryFn);
+          } catch (e) {
+            this.message = 'SDL 启动异常: ' + String(e);
+          }
+        }, 150);
+      }).catch((e: object) => {
+        this.message = '获取窗口失败: ' + JSON.stringify(e);
+      });
+      return true;
+    } catch (err) {
+      this.message = 'SDL 启动异常: ' + String(err);
+      return false;
+    }
+  }
+
+  private startSdlTest(): void {
+    if (this.sdlActive) return;
+    this.startSdlSession('wpr_sdl_smoke');
+  }
+
+  private launch(app: InstalledApp): void {
+    if (this.sdlActive) {
+      this.message = '游戏正在运行，请先退出游戏';
+      return;
+    }
+    if (this.installing) {
+      this.message = '正在安装，请稍候';
+      return;
+    }
+    try {
+      let asmFile: string = app.entryPointAssembly;
+      if (asmFile.length === 0) {
+        asmFile = app.productId + '.dll';
+      } else if (!asmFile.toLowerCase().endsWith('.dll')) {
+        asmFile = asmFile + '.dll';
+      }
+      let installed = false;
+      try {
+        installed = fileIo.accessSync(app.installDir);
+      } catch (err) {
+        installed = false;
+      }
+      if (!installed) {
+        this.showLaunchInfo = {
+          ok: false,
+          code: 'E_NOT_INSTALLED',
+          message: '游戏安装目录缺失，请卸载后重新导入 XAP。'
+        };
+        return;
+      }
+      const report: RuntimeReport = WprCore.runtimeReport();
+      if (!report.ready) {
+        this.showLaunchInfo = {
+          ok: false,
+          code: 'RUNTIME_MISSING',
+          message: '运行时组件缺失，无法启动游戏：\n' + report.missing.join('\n'),
+          runtime: report
+        };
+        return;
+      }
+      let hasEntry = false;
+      try {
+        hasEntry = fileIo.accessSync(app.installDir + '/' + asmFile);
+      } catch (err) {
+        hasEntry = false;
+      }
+      if (!hasEntry) {
+        this.showLaunchInfo = {
+          ok: false,
+          code: 'E_ENTRY_MISSING',
+          message: '游戏入口程序集缺失：' + asmFile + '\n安装可能不完整，请卸载后重新导入 XAP。'
+        };
+        return;
+      }
+      WprCore.writeLaunchConfig(app, asmFile);
+      this.showLaunchInfo = null;
+      this.resetLaunchState();
+      this.message = '正在启动 ' + app.title + ' ...';
+      if (!this.startSdlSession('wpr_sdl_main')) return;
+      this.startGamePolling();
+    } catch (err) {
+      this.message = '启动异常: ' + String(err);
+    }
+  }
+
+  @Builder
+  private AppCard(app: InstalledApp) {
+    Row() {
+      if (this.iconMap.has(app.productId)) {
+        Image(this.iconMap.get(app.productId))
+          .width(56)
+          .height(56)
+          .borderRadius(12)
+          .objectFit(ImageFit.Cover)
+          .backgroundColor('#2B3A57')
+      } else {
+        Column() {
+          Text(app.title.slice(0, 1).toUpperCase())
+            .fontSize(26)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#E8EEF9')
+        }
+        .width(56)
+        .height(56)
+        .borderRadius(12)
+        .backgroundColor('#2B3A57')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      Column() {
+        Text(app.title)
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F2F6FC')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(`${app.publisher} · v${app.version || '?'} · ${app.runtimeType}`)
+          .fontSize(12)
+          .fontColor('#8FA3C4')
+          .margin({ top: 4 })
+        Text(`${app.entryPointAssembly}.dll · ${app.assemblyParts.length} 个程序集 · ${app.wmaCount} 个 WMA`)
+          .fontSize(11)
+          .fontColor('#6B80A3')
+          .margin({ top: 4 })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      .margin({ left: 14 })
+
+      Button('启动')
+        .fontSize(14)
+        .height(36)
+        .backgroundColor('#2F6FED')
+        .onClick(() => this.launch(app))
+      Button('卸载')
+        .fontSize(13)
+        .height(36)
+        .backgroundColor('#3A2630')
+        .fontColor('#F0A0AE')
+        .margin({ left: 8 })
+        .onClick(() => this.uninstall(app))
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(14)
+    .backgroundColor('#1B2437')
+    .border({ width: 1, color: '#2A3852' })
+  }
+
+  build() {
+    Stack() {
+      Column() {
+        // Header
+        Row() {
+          Column() {
+            Text('WPR · WP7/8 XNA 运行器')
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F2F6FC')
+            Text('HarmonyOS API 26 · 原生 ArkTS + NAPI 壳')
+              .fontSize(12)
+              .fontColor('#8FA3C4')
+              .margin({ top: 4 })
+          }
+          .alignItems(HorizontalAlign.Start)
+
+          Blank()
+          Button('运行时状态')
+            .fontSize(13)
+            .height(36)
+            .backgroundColor('#25324B')
+            .onClick(() => { this.refreshRuntime(); this.showRuntime = true; })
+          Button('导入 XAP')
+            .fontSize(13)
+            .height(36)
+            .backgroundColor('#2F6FED')
+            .margin({ left: 10 })
+            .onClick(() => this.importXap())
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 20, bottom: 12 })
+
+        if (this.message.length > 0) {
+          Row() {
+            Text(this.message)
+              .fontSize(13)
+              .fontColor('#B8D0FF')
+            Blank()
+            Text('×')
+              .fontSize(16)
+              .fontColor('#8FA3C4')
+              .onClick(() => this.message = '')
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .borderRadius(10)
+          .backgroundColor('#1E2E4A')
+          .margin({ bottom: 10 })
+        }
+
+        // Runtime readiness banner
+        if (this.runtime) {
+          Row() {
+            Text(this.runtime.ready ? '● 运行时就绪' : '● 缺少 OHOS Mono/FNA 运行时')
+              .fontSize(12)
+              .fontColor(this.runtime.ready ? '#7CE0A8' : '#F0B273')
+            Blank()
+            Text(`缺失 ${this.runtime.missing.length} 项 · 查看详情`)
+              .fontSize(12)
+              .fontColor('#8FA3C4')
+              .onClick(() => this.showRuntime = true)
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .borderRadius(10)
+          .backgroundColor(this.runtime.ready ? '#173028' : '#2F271C')
+          .margin({ bottom: 12 })
+        }
+
+        Scroll() {
+          Column() {
+            if (this.apps.length === 0) {
+              Column() {
+                Text('尚未安装 XAP 游戏')
+                  .fontSize(18)
+                  .fontColor('#C7D5EC')
+                Text('点击右上角「导入 XAP」选择已解密的 WP7/8 XNA 游戏包')
+                  .fontSize(13)
+                  .fontColor('#7D91B4')
+                  .margin({ top: 10 })
+                  .textAlign(TextAlign.Center)
+              }
+              .width('100%')
+              .padding({ top: 80 })
+            } else {
+              ForEach(this.apps, (app: InstalledApp) => {
+                this.AppCard(app)
+              }, (app: InstalledApp) => app.productId)
+            }
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, bottom: 24 })
+        }
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#111827')
+
+      // Import review overlay
+      if (this.pending) {
+        Column() {
+          Column() {
+            Text('XAP 包信息')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F2F6FC')
+            Text(`标题: ${this.pending.manifest.title}`).fontSize(14).fontColor('#C7D5EC').margin({ top: 14 })
+            Text(`ProductID: ${this.pending.manifest.productId}`).fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+            Text(`RuntimeType: ${this.pending.manifest.runtimeType} · 版本: ${this.pending.manifest.version}`)
+              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+            Text(`入口: ${this.pending.manifest.entryPointAssembly}.dll → ${this.pending.manifest.entryPointType}`)
+              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+            Text(`ZIP 条目: ${this.pending.entryCount} · 程序集: ${this.pending.manifest.assemblyParts.length}`)
+              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+            Row() {
+              Button('取消').backgroundColor('#334155').onClick(() => this.pending = null)
+              Button('安装').backgroundColor('#2F6FED').margin({ left: 12 }).onClick(() => this.confirmInstall())
+            }
+            .margin({ top: 20 })
+          }
+          .width('86%')
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      // Install progress overlay (async extraction polled from native worker)
+      if (this.installing) {
+        Column() {
+          Column() {
+            Text('正在安装游戏').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#F2F6FC')
+            Text(this.installPhase)
+              .fontSize(13)
+              .fontColor('#9DB0D0')
+              .margin({ top: 12 })
+            Progress({
+              value: this.installCur,
+              total: this.installTotal > 0 ? this.installTotal : 1,
+              type: ProgressType.Linear
+            })
+              .width('100%')
+              .color('#2F6FED')
+              .backgroundColor('#334155')
+              .margin({ top: 14 })
+            Row() {
+              Text(`${this.installCur} / ${this.installTotal}`).fontSize(12).fontColor('#8FA3C4')
+              Blank()
+              Text(`${this.installTotal > 0 ? Math.min(100, Math.round(this.installCur * 100 / this.installTotal)) : 0}%`)
+                .fontSize(12)
+                .fontColor('#8FA3C4')
+            }
+            .width('100%')
+            .margin({ top: 8 })
+          }
+          .width('72%')
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      // Runtime detail overlay
+      if (this.showRuntime && this.runtime) {
+        Column() {
+          Column() {
+            Row() {
+              Text('OHOS 运行时组件')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#F2F6FC')
+              Blank()
+              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showRuntime = false)
+            }
+            .width('100%')
+
+            Text('执行 XNA 游戏需要为鸿蒙编译的 Mono/FNA 原生栈，\n放到 filesDir/wpr/runtime/ 后即可启动游戏。\nJIT 动态代码执行: ' +
+              (this.runtime!.jitAvailable ? '支持' : '不支持'))
+              .fontSize(12)
+              .fontColor('#9DB0D0')
+              .margin({ top: 8 })
+
+            Scroll() {
+              Column() {
+                ForEach(Object.keys(this.runtime!.libs), (lib: string) => {
+                  Row() {
+                    Text(this.runtime!.libs[lib] ? '✓' : '✗')
+                      .fontColor(this.runtime!.libs[lib] ? '#7CE0A8' : '#F08080')
+                      .fontSize(14)
+                    Text(lib).fontSize(13).fontColor('#C7D5EC').margin({ left: 8 })
+                  }
+                  .width('100%')
+                  .padding({ top: 5, bottom: 5 })
+                })
+                ForEach(Object.keys(this.runtime!.assemblies), (asm: string) => {
+                  Row() {
+                    Text(this.runtime!.assemblies[asm] ? '✓' : '✗')
+                      .fontColor(this.runtime!.assemblies[asm] ? '#7CE0A8' : '#F08080')
+                      .fontSize(14)
+                    Text(asm).fontSize(13).fontColor('#C7D5EC').margin({ left: 8 })
+                  }
+                  .width('100%')
+                  .padding({ top: 5, bottom: 5 })
+                })
+              }
+              .alignItems(HorizontalAlign.Start)
+            }
+            .height(280)
+            .margin({ top: 10 })
+
+            Button('关闭')
+              .width('100%')
+              .backgroundColor('#2F6FED')
+              .margin({ top: 12 })
+              .onClick(() => this.showRuntime = false)
+          }
+          .width('82%')
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      // Launch diagnostics overlay
+      if (this.showLaunchInfo) {
+        Column() {
+          Column() {
+            Text('无法启动游戏')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F0B273')
+            Text(this.showLaunchInfo.message ?? this.showLaunchInfo.code)
+              .fontSize(14)
+              .fontColor('#C7D5EC')
+              .margin({ top: 12 })
+            if (this.showLaunchInfo.runtime) {
+              Text('缺失组件:\n' + this.showLaunchInfo.runtime.missing.join('\n'))
+                .fontSize(12)
+                .fontColor('#9DB0D0')
+                .margin({ top: 10 })
+            }
+            Button('知道了')
+              .backgroundColor('#2F6FED')
+              .margin({ top: 16 })
+              .onClick(() => this.showLaunchInfo = null)
+          }
+          .width('82%')
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+      }
+
+      if (this.sdlActive && this.rootNodeController) {
+        NodeContainer(this.rootNodeController)
+          .width('100%')
+          .height('100%')
+      }
+
+      // Achievement unlock toast (drawn above the SDL surface)
+      if (this.achToast) {
+        Column() {
+          Row() {
+            Text('🏆')
+              .fontSize(24)
+              .margin({ right: 10 })
+            Column() {
+              Text('成就解锁')
+                .fontSize(11)
+                .fontColor('#FFD98A')
+              Text(this.achToast!.name)
+                .fontSize(15)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .margin({ top: 2 })
+              if (this.achToast!.score > 0) {
+                Text(`${this.achToast!.score} G`)
+                  .fontSize(12)
+                  .fontColor('#FFD98A')
+                  .margin({ top: 2 })
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
+            .constraintSize({ maxWidth: 420 })
+          }
+          .padding({ left: 16, right: 20, top: 10, bottom: 10 })
+          .borderRadius(14)
+          .backgroundColor('#E61B2437')
+          .border({ width: 1, color: '#FFD98A' })
+          .shadow({ radius: 14, color: '#66000000' })
+        }
+        .width('100%')
+        .position({ y: 24 })
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.None)
+      }
+    }
+  }
+}

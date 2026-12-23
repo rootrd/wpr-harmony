@@ -1,0 +1,14 @@
+/hvigor/.cache/
+/.hvigor/
+/entry/build/
+/oh_modules/
+/node_modules/
+*.hap
+*.hsp
+*.app
+*.log
+.DS_Store
+/.cxx/
+/entry/.cxx/
+/entry/.preview/
+/.preview/
