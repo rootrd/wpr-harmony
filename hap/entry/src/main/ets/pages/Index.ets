@@ -12,6 +12,7 @@ import { addRootNode } from '../service/adapter_c/utils/AdapterTs';
 import { NodeParams, NodeType, ViewNodeController } from '../service/adapter_c/common/Node';
 import { XComponentModel } from '../service/adapter_c/common/ComponentModel';
 import { notifySdlAboutToAppear } from '../service/SdlModule';
+import { RuntimeUnpacker } from '../service/RuntimeUnpacker';
 
 interface NotifPayload {
   type?: string;
@@ -49,6 +50,10 @@ struct Index {
   @State private crashBanner: string = '';
   @State private crashText: string = '';
   @State private showCrash: boolean = false;
+  @StorageLink('rtUnpackState') @Watch('onRtUnpackChange') private rtUnpackState: string = 'checking';
+  @StorageLink('rtUnpackDone') private rtUnpackDone: number = 0;
+  @StorageLink('rtUnpackTotal') private rtUnpackTotal: number = 287;
+  @StorageLink('rtUnpackError') private rtUnpackError: string = '';
   private sdlWindowId: number = 0;
   private installTimer: number = -1;
   private gameTimer: number = -1;
@@ -91,6 +96,17 @@ struct Index {
     if (this.crashText.length === 0) return;
     const ok = await WprCore.exportCrash(this.crashText);
     this.message = ok ? '崩溃日志已导出' : '未导出崩溃日志';
+  }
+
+  private onRtUnpackChange(): void {
+    if (this.rtUnpackState === 'ready') {
+      this.refreshRuntime();
+    }
+  }
+
+  private retryUnpack(): void {
+    const ctx = getContext(this) as common.UIAbilityContext;
+    RuntimeUnpacker.retry();
   }
 
   private refreshRuntime(): void {
@@ -457,6 +473,12 @@ struct Index {
         };
         return;
       }
+      if (this.rtUnpackState !== 'ready') {
+        this.message = this.rtUnpackState === 'error'
+          ? '运行环境准备失败，请重试：' + this.rtUnpackError
+          : '正在准备运行环境 ' + this.rtUnpackDone + '/' + this.rtUnpackTotal + '，请稍候';
+        return;
+      }
       const report: RuntimeReport = WprCore.runtimeReport();
       if (!report.ready) {
         this.showLaunchInfo = {
@@ -539,7 +561,8 @@ struct Index {
       Button('启动')
         .fontSize(14)
         .height(36)
-        .backgroundColor('#2F6FED')
+        .enabled(this.rtUnpackState === 'ready')
+        .backgroundColor(this.rtUnpackState === 'ready' ? '#2F6FED' : '#3B4A63')
         .onClick(() => this.launch(app))
       Button('卸载')
         .fontSize(13)
@@ -607,8 +630,48 @@ struct Index {
           .margin({ bottom: 10 })
         }
 
+        // Runtime payload unpacking progress (B1)
+        if (this.rtUnpackState !== 'ready') {
+          Column() {
+            Row() {
+              Text(this.rtUnpackState === 'error' ? '● 运行环境准备失败' : '● 正在准备运行环境 ' + this.rtUnpackDone + '/' + this.rtUnpackTotal)
+                .fontSize(13)
+                .fontColor(this.rtUnpackState === 'error' ? '#F08080' : '#B8D0FF')
+              Blank()
+              if (this.rtUnpackState === 'error') {
+                Button('重试')
+                  .fontSize(12)
+                  .height(30)
+                  .backgroundColor('#334155')
+                  .onClick(() => this.retryUnpack())
+              }
+            }
+            .width('100%')
+            if (this.rtUnpackState !== 'error') {
+              Progress({ value: this.rtUnpackDone, total: this.rtUnpackTotal > 0 ? this.rtUnpackTotal : 1, type: ProgressType.Linear })
+                .width('100%')
+                .margin({ top: 8 })
+              Text('首次启动正在解压 Mono/FNA 运行时，期间可浏览列表，解包完成后自动开放启动')
+                .fontSize(11)
+                .fontColor('#8FA3C4')
+                .margin({ top: 6 })
+            } else {
+              Text(this.rtUnpackError + '（已完成 ' + this.rtUnpackDone + '/' + this.rtUnpackTotal + '）')
+                .fontSize(12)
+                .fontColor('#F0B273')
+                .margin({ top: 6 })
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+          .borderRadius(10)
+          .backgroundColor(this.rtUnpackState === 'error' ? '#331E24' : '#1E2E4A')
+          .margin({ bottom: 12 })
+        }
+
         // Runtime readiness banner
-        if (this.runtime) {
+        if (this.runtime && this.rtUnpackState === 'ready') {
           Row() {
             Text(this.runtime.ready ? '● 运行时就绪' : '● 缺少 OHOS Mono/FNA 运行时')
               .fontSize(12)
