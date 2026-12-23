@@ -60,6 +60,7 @@ bool OpenZip(FILE *fp, std::vector<ZipEntry> &entries) {
   for (uint16_t i = 0; i < totalEntries; ++i) {
     if (pos + 46 > cd.size() || Rd32(cd.data() + pos) != 0x02014b50) return false;
     ZipEntry e;
+    e.flags = Rd16(cd.data() + pos + 8);
     e.method = Rd16(cd.data() + pos + 10);
     e.crc32 = Rd32(cd.data() + pos + 16);
     e.compressedSize = Rd32(cd.data() + pos + 20);

@@ -11,6 +11,7 @@ namespace wpr {
 
 struct ZipEntry {
   std::string name;
+  uint16_t flags = 0;
   uint32_t method = 0;
   uint32_t compressedSize = 0;
   uint32_t uncompressedSize = 0;

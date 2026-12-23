@@ -172,6 +172,32 @@ static const ZipEntry *FindEntry(const std::vector<ZipEntry> &entries, const std
   return nullptr;
 }
 
+// Normalizes a ZIP entry path for case-insensitive lookup (ZIP names are '/'; XAP
+// manifests sometimes use '\' or a leading "./").
+static std::string NormalizeEntryPath(std::string p) {
+  for (char &c : p) {
+    if (c == '\\') c = '/';
+  }
+  while (p.rfind("./", 0) == 0) p.erase(0, 2);
+  while (!p.empty() && p.front() == '/') p.erase(0, 1);
+  return Lower(p);
+}
+
+static const ZipEntry *FindPathEntry(const std::vector<ZipEntry> &entries, const std::string &path) {
+  std::string want = NormalizeEntryPath(path);
+  if (want.empty()) return nullptr;
+  for (const auto &e : entries) {
+    if (!e.isDir() && NormalizeEntryPath(e.name) == want) return &e;
+  }
+  return nullptr;
+}
+
+static std::string AssemblyKey(std::string name) {
+  name = Lower(name);
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0) name.resize(name.size() - 4);
+  return name;
+}
+
 static Manifest ParseManifest(const std::string &wmaXml, const std::string &appXml) {
   Manifest m;
   m.hasWmaManifest = !wmaXml.empty();
@@ -507,7 +533,8 @@ struct XapInfo {
 };
 
 // Opens the XAP, reads both manifests and classifies any incompatibility with a stable
-// error code (E_*), so the ArkTS shell can present actionable diagnostics.
+// error code (E_*), so the ArkTS shell can present actionable diagnostics before install.
+// All checks run at import time: the review dialog is only shown for installable XNA packages.
 static bool ValidateXapFile(const std::string &path, XapInfo &info, std::string &code, std::string &msg) {
   FILE *fp = fopen(path.c_str(), "rb");
   if (!fp) {
@@ -515,43 +542,136 @@ static bool ValidateXapFile(const std::string &path, XapInfo &info, std::string 
     msg = "cannot open xap file (moved, deleted or no permission)";
     return false;
   }
+  // PlayReady (PRE) containers from the Windows Phone Store are AES-encrypted XAPs wrapped
+  // in a header starting with DWORD 0x07455250 ("PRE"), not ZIP archives.
+  uint8_t magic[4] = {0, 0, 0, 0};
+  size_t got = fread(magic, 1, sizeof(magic), fp);
+  if (got == sizeof(magic) && magic[0] == 0x50 && magic[1] == 0x52 && magic[2] == 0x45 && magic[3] == 0x07) {
+    fclose(fp);
+    code = "E_DRM";
+    msg = "PlayReady-encrypted XAP (PRE container)";
+    return false;
+  }
+  rewind(fp);
   if (!OpenZip(fp, info.entries)) {
     fclose(fp);
     code = "E_ZIP";
     msg = "invalid zip/xap archive (corrupted or truncated download)";
     return false;
   }
+  if (info.entries.empty()) {
+    fclose(fp);
+    code = "E_ZIP";
+    msg = "empty archive";
+    return false;
+  }
+  for (const auto &e : info.entries) {
+    if (!e.isDir() && (e.flags & 1u)) {
+      fclose(fp);
+      code = "E_ZIP_ENCRYPTED";
+      msg = "encrypted zip entry (password-protected archive): " + e.name;
+      return false;
+    }
+  }
+  // Marketplace-signed packages embed a PlayReady header; this runner has no license handling.
+  if (FindEntry(info.entries, "wmappprheader.xml")) {
+    fclose(fp);
+    code = "E_DRM";
+    msg = "DRM-signed Marketplace XAP (WMAppPRHeader.xml)";
+    return false;
+  }
   const ZipEntry *wmaEntry = FindEntry(info.entries, "wmappmanifest.xml");
   const ZipEntry *appEntry = FindEntry(info.entries, "appmanifest.xaml");
   std::string wmaXml, appXml;
-  if (wmaEntry) ReadEntry(fp, *wmaEntry, wmaXml);
-  if (appEntry) ReadEntry(fp, *appEntry, appXml);
+  if (wmaEntry && (!ReadEntry(fp, *wmaEntry, wmaXml) || wmaXml.empty())) {
+    fclose(fp);
+    code = "E_MANIFEST_UNREADABLE";
+    msg = "cannot read WMAppManifest.xml (entry corrupted)";
+    return false;
+  }
+  if (appEntry && (!ReadEntry(fp, *appEntry, appXml) || appXml.empty())) {
+    fclose(fp);
+    code = "E_MANIFEST_UNREADABLE";
+    msg = "cannot read AppManifest.xaml (entry corrupted)";
+    return false;
+  }
   fclose(fp);
 
   info.manifest = ParseManifest(wmaXml, appXml);
-  if (!info.manifest.hasWmaManifest) {
+  const Manifest &m = info.manifest;
+  if (!m.hasWmaManifest) {
     code = "E_NO_WMAPP";
     msg = "missing WMAppManifest.xml";
     return false;
   }
-  if (!info.manifest.hasAppManifest) {
+  if (!m.hasAppManifest) {
     code = "E_NO_APPMANIFEST";
     msg = "missing AppManifest.xaml";
     return false;
   }
-  if (info.manifest.productId.empty()) {
+  if (m.productId.empty()) {
     code = "E_NO_PRODUCTID";
     msg = "missing ProductID in WMAppManifest.xml";
     return false;
   }
-  if (info.manifest.entryPointType.empty()) {
+  if (m.productId.size() > 96 || m.productId.find("..") != std::string::npos ||
+      m.productId.find('/') != std::string::npos || m.productId.find('\\') != std::string::npos) {
+    code = "E_BAD_PRODUCTID";
+    msg = "unsafe ProductID in WMAppManifest.xml";
+    return false;
+  }
+  if (m.title.empty()) {
+    code = "E_NO_TITLE";
+    msg = "missing Title in WMAppManifest.xml";
+    return false;
+  }
+  std::string runtimeType = Lower(Trim(m.runtimeType));
+  if (runtimeType.empty()) {
+    code = "E_NO_RUNTIME_TYPE";
+    msg = "missing RuntimeType in WMAppManifest.xml";
+    return false;
+  }
+  if (runtimeType != "xna") {
+    if (runtimeType == "silverlight") {
+      code = "E_RUNTIME_SILVERLIGHT";
+      msg = "Silverlight application (RuntimeType=Silverlight); only XNA games are supported";
+    } else {
+      code = "E_RUNTIME_UNSUPPORTED";
+      msg = "unsupported RuntimeType: " + m.runtimeType;
+    }
+    return false;
+  }
+  if (m.entryPointType.empty()) {
     code = "E_NO_ENTRY";
     msg = "missing EntryPointType in AppManifest.xaml";
     return false;
   }
-  if (info.manifest.runtimeType != "XNA") {
-    code = "E_RUNTIME_UNSUPPORTED";
-    msg = "unsupported RuntimeType: " + (info.manifest.runtimeType.empty() ? std::string("(empty)") : info.manifest.runtimeType);
+  if (m.entryPointAssembly.empty()) {
+    code = "E_NO_ENTRY_ASSEMBLY";
+    msg = "missing EntryPointAssembly in AppManifest.xaml";
+    return false;
+  }
+  if (m.assemblyParts.empty()) {
+    code = "E_NO_ASSEMBLIES";
+    msg = "no <AssemblyPart> entries in AppManifest.xaml";
+    return false;
+  }
+  std::string entrySource;
+  const std::string wantAsm = AssemblyKey(m.entryPointAssembly);
+  for (const auto &part : m.assemblyParts) {
+    if (!part.first.empty() && AssemblyKey(part.first) == wantAsm) {
+      entrySource = part.second;
+      break;
+    }
+  }
+  if (entrySource.empty()) {
+    code = "E_ENTRY_MISSING";
+    msg = "entry assembly not listed in AppManifest.xaml AssemblyPart: " + m.entryPointAssembly;
+    return false;
+  }
+  if (!FindPathEntry(info.entries, entrySource)) {
+    code = "E_ENTRY_MISSING";
+    msg = "entry assembly file missing in XAP: " + entrySource;
     return false;
   }
   return true;

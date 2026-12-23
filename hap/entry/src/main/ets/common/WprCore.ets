@@ -180,28 +180,47 @@ export class WprCore {
   }
 
   // Classifies native/launch error codes into actionable Chinese messages.
+  // Keep in sync with docs/error-codes.md.
   static describeError(code: string | undefined, fallback: string): string {
     switch (code ?? '') {
       case 'E_OPEN':
         return '无法打开文件：文件可能已被移动、删除或没有读取权限';
       case 'E_ZIP':
-        return '不是有效的 XAP 压缩包：文件损坏或未下载完整';
+        return '不是有效的 XAP 压缩包：文件损坏、为空或未下载完整';
+      case 'E_ZIP_ENCRYPTED':
+        return '压缩包条目已加密（密码保护的 ZIP），无法安装';
+      case 'E_DRM':
+        return '检测到 DRM / 加密的 XAP（商店 PlayReady 封装，或带 WMAppPRHeader.xml 的签名包）。请使用已购并解密的 XAP';
+      case 'E_MANIFEST_UNREADABLE':
+        return '清单文件无法读取或已损坏，请重新获取 XAP';
       case 'E_NO_WMAPP':
         return '缺少 WMAppManifest.xml：这不是 WP7/8 应用包';
       case 'E_NO_APPMANIFEST':
         return '缺少 AppManifest.xaml：这不是 XNA 游戏包';
       case 'E_NO_PRODUCTID':
         return '应用清单缺少 ProductID，无法安装';
-      case 'E_NO_ENTRY':
-        return '应用清单缺少入口点 EntryPointType';
+      case 'E_BAD_PRODUCTID':
+        return '应用清单中的 ProductID 非法，无法安全安装';
+      case 'E_NO_TITLE':
+        return '应用清单缺少 Title（应用标题），无法导入';
+      case 'E_NO_RUNTIME_TYPE':
+        return '应用清单缺少 RuntimeType，无法判断应用类型';
+      case 'E_RUNTIME_SILVERLIGHT':
+        return '这是 Silverlight 应用，不是 XNA 游戏：本运行器仅支持 RuntimeType="XNA" 的 WP7/8 游戏';
       case 'E_RUNTIME_UNSUPPORTED':
         return '不支持该应用类型：仅支持 RuntimeType="XNA" 的游戏（' + fallback + '）';
+      case 'E_NO_ENTRY':
+        return '应用清单缺少入口点 EntryPointType';
+      case 'E_NO_ENTRY_ASSEMBLY':
+        return 'AppManifest.xaml 缺少 EntryPointAssembly（入口程序集名）';
+      case 'E_NO_ASSEMBLIES':
+        return 'AppManifest.xaml 未列出任何程序集（AssemblyPart）';
+      case 'E_ENTRY_MISSING':
+        return fallback.length > 0 ? '入口程序集缺失：' + fallback : '游戏入口程序集缺失，请重新导入 XAP';
       case 'E_EXTRACT':
         return '解包失败：存储空间不足或压缩包损坏';
       case 'RUNTIME_MISSING':
         return '运行时组件缺失，请重新安装应用';
-      case 'E_ENTRY_MISSING':
-        return fallback.length > 0 ? fallback : '游戏入口程序集缺失，安装可能不完整，请重新导入';
       default:
         return fallback.length > 0 ? fallback : '未知错误';
     }

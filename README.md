@@ -110,6 +110,16 @@ docs/screenshots/        真机截图
 
 `hap/entry/src/main/resources/rawfile/wpr_runtime/` 由 WPR 适配程序集（`managed/Core` 各工程输出）与 Mono 4.5 BCL/Facades 组成。若需从零生成：准备 Mono 的 netstandard/4.5 BCL 与 `Facades/`，与编译好的 WPR.*.dll 一并放入该目录。
 
+## 本地单测（XAP 校验）
+
+`tests/unit/` 是导入校验的主机单测：用合成的最小 XAP 夹具（无任何真实游戏数据）覆盖合法包与各类非法包（非 ZIP、空包、截断、PlayReady 封装、`WMAppPRHeader.xml`、加密标志、清单损坏、Silverlight/未知类型、缺字段、入口程序集缺失等 24 种）。需要 Linux/macOS 上的 `g++`（C++17）与 zlib：
+
+```bash
+bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp（NDK API 用 shim 替代）→ 比对错误码
+```
+
+错误码定义与用户提示对照见 [`docs/error-codes.md`](docs/error-codes.md)。
+
 ## 使用
 
 1. 安装并启动应用，首页显示运行时就绪状态与应用列表。
