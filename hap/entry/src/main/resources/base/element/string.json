@@ -2,7 +2,6 @@
   "string": [
     { "name": "module_desc", "value": "WP7-8 XNA 运行器" },
     { "name": "EntryAbility_desc", "value": "WP7-8 XNA 运行器" },
-    { "name": "EntryAbility_label", "value": "WPR 运行器" },
-    { "name": "perm_read_media", "value": "用于导入本地 XAP 游戏包" }
+    { "name": "EntryAbility_label", "value": "WPR 运行器" }
   ]
 }

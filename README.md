@@ -118,6 +118,13 @@ docs/screenshots/        真机截图
 4. 点「启动」进入游戏（应用内 XComponent 全屏呈现；触控映射到游戏 480×800/800×480 逻辑窗口）。
 5. 返回应用列表可「卸载」游戏目录。
 
+## 权限与隐私
+
+- **不申请任何系统权限**：`module.json5` 的 `requestPermissions` 为空。导入 XAP 使用系统文件选择器（`DocumentViewPicker`），文件访问由系统按次授权，无需媒体/存储权限；振动等能力将来接入时才会按需补充 `ohos.permission.VIBRATE`。
+- **不联网**：未声明 `INTERNET` 等网络权限，应用与所运行的游戏不联网；无遥测、统计、崩溃上报或广告 SDK。
+- **数据只在沙箱内**：游戏安装目录位于应用沙箱 `files/wpr/apps/<productId>`，存档写入沙箱内 `IsolatedStorage`，成就/通知/日志位于 `files/wpr`；卸载游戏或卸载应用时删除对应数据。
+- **诊断日志仅本地保存**（`game.log`、`runtime_status.txt` 等），不会自动上传；只有用户主动导出时才离开设备（路线图 E5）。
+
 ## 已知限制
 
 - 目前仅适配 XNA（非 Silverlight）游戏，需要已解密 XAP（商城 DRM 加密包无法导入）。
