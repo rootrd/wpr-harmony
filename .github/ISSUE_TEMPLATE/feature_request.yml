@@ -1,0 +1,40 @@
+name: 功能建议 / Feature request
+description: 提出新功能、兼容性样本或体验改进
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 描述当前遇到的限制或痛点
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 期望的行为、界面或实现思路
+  - type: input
+    id: sample
+    attributes:
+      label: 相关游戏/样本（可选）
+      description: 仅填写名称与类型（WP7/WP8、XNA 版本、XNA HiDef/Reach），不要附文件
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及领域
+      options:
+        - 兼容性（渲染 / 音频 / 输入）
+        - 生命周期 / 窗口几何 / 安全区
+        - 界面 / 主题 / 无障碍 / 国际化
+        - 存储 / 成就 / 应用管理
+        - 性能 / 包体 / 长稳
+        - 构建 / 测试 / 文档 / 合规
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 范围确认
+      options:
+        - label: 该建议不涉及 DRM 绕过、游戏本体分发或 Silverlight 支持
+          required: true

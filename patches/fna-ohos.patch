@@ -18,7 +18,7 @@ diff --git a/src/FNAPlatform/FNAPlatform.cs b/src/FNAPlatform/FNAPlatform.cs
  /* FNA - XNA4 Reimplementation for Desktop Platforms
   * Copyright 2009-2022 Ethan Lee and the MonoGame Team
   *
-@@ -364,6 +364,12 @@
+@@ -364,6 +364,12 @@ namespace Microsoft.Xna.Framework
  		public delegate bool SupportsOrientationChangesFunc();
  		public static readonly SupportsOrientationChangesFunc SupportsOrientationChanges;
  
@@ -40,12 +40,10 @@ diff --git a/src/FNAPlatform/SDL2_FNAPlatform.cs b/src/FNAPlatform/SDL2_FNAPlatf
  /* FNA - XNA4 Reimplementation for Desktop Platforms
   * Copyright 2009-2022 Ethan Lee and the MonoGame Team
   *
-@@ -830,6 +830,34 @@
- 				graphicsAdapter
- 			);
+@@ -832,6 +832,34 @@ namespace Microsoft.Xna.Framework
  			window.INTERNAL_OnOrientationChanged();
-+		}
-+
+ 		}
+ 
 +		// OHOS/WPR: lets the host emulate a device orientation change (WP7 requested it
 +		// via GraphicsDeviceManager). Flipped dimensions, updated window orientation,
 +		// device reset and the OrientationChanged event all match the SDL event path.
@@ -72,10 +70,12 @@ diff --git a/src/FNAPlatform/SDL2_FNAPlatform.cs b/src/FNAPlatform/SDL2_FNAPlatf
 +				graphicsDevice.Adapter,
 +				window
 +			);
- 		}
- 
++		}
++
  		public static bool IsMobilePlatform()
-@@ -900,6 +900,12 @@
+ 		{
+ 			return OSVersion.Equals("iOS") || OSVersion.Equals("Android");
+@@ -872,6 +900,12 @@ namespace Microsoft.Xna.Framework
  			char* charsBuffer = stackalloc char[32]; // SDL_TEXTINPUTEVENT_TEXT_SIZE
  			while (SDL.SDL_PollEvent(out evt) == 1)
  			{
@@ -88,10 +88,68 @@ diff --git a/src/FNAPlatform/SDL2_FNAPlatform.cs b/src/FNAPlatform/SDL2_FNAPlatf
  				// Keyboard
  				if (evt.type == SDL.SDL_EventType.SDL_KEYDOWN)
  				{
+diff --git a/src/Game.cs b/src/Game.cs
+--- a/src/Game.cs
++++ b/src/Game.cs
+@@ -419,8 +419,54 @@ namespace Microsoft.Xna.Framework
+ 			AfterLoop();
+ 		}
+ 
++		// OHOS/WPR: per-second frame statistics for the in-game overlay (E4/D1).
++		// Written atomically to $HOME/fps.txt (HOME is the app sandbox data root, set by libwprhost).
++		private static long INTERNAL_fpsFrames;
++		private static long INTERNAL_fpsLastTicks;
++
++		private static void INTERNAL_ReportFps()
++		{
++			try
++			{
++				long now = Stopwatch.GetTimestamp();
++				INTERNAL_fpsFrames++;
++				if (INTERNAL_fpsLastTicks == 0)
++				{
++					INTERNAL_fpsLastTicks = now;
++					return;
++				}
++				double sec = (now - INTERNAL_fpsLastTicks) / (double)Stopwatch.Frequency;
++				if (sec < 1.0)
++				{
++					return;
++				}
++				double fps = INTERNAL_fpsFrames / sec;
++				INTERNAL_fpsFrames = 0;
++				INTERNAL_fpsLastTicks = now;
++				string home = Environment.GetEnvironmentVariable("HOME");
++				if (string.IsNullOrEmpty(home))
++				{
++					return;
++				}
++				string path = System.IO.Path.Combine(home, "fps.txt");
++				string tmp = path + ".tmp";
++				System.IO.File.WriteAllText(tmp,
++					"{\"fps\":" + fps.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) +
++					",\"time\":\"" + DateTime.Now.ToString("o") + "\"}");
++				if (System.IO.File.Exists(path))
++				{
++					System.IO.File.Delete(path);
++				}
++				System.IO.File.Move(tmp, path);
++			}
++			catch
++			{
++			}
++		}
++
+ 		public void Tick()
+ 		{
++			INTERNAL_ReportFps();
+ 			/* NOTE: This code is very sensitive and can break very badly,
+ 			 * even with what looks like a safe change. Be sure to test
+ 			 * any change fully in both the fixed and variable timestep
 diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
 --- a/src/TitleContainer.cs
 +++ b/src/TitleContainer.cs
-@@ -32,19 +32,9 @@
+@@ -32,19 +32,9 @@ namespace Microsoft.Xna.Framework
  		public static Stream OpenStream(string name)
  		{
  			string safeName = MonoGame.Utilities.FileHelpers.NormalizeFilePathSeparators(name);
@@ -114,7 +172,7 @@ diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
  		}
  
  		#endregion
-@@ -54,23 +44,8 @@
+@@ -54,23 +44,8 @@ namespace Microsoft.Xna.Framework
  		internal static IntPtr ReadToPointer(string name, out IntPtr size)
  		{
  			string safeName = MonoGame.Utilities.FileHelpers.NormalizeFilePathSeparators(name);
@@ -140,7 +198,7 @@ diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
  			if (!File.Exists(realName))
  			{
  				throw new FileNotFoundException(realName);
-@@ -134,6 +109,60 @@
+@@ -134,6 +109,60 @@ namespace Microsoft.Xna.Framework
  		}
  #endif
  

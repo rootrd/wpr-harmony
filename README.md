@@ -27,9 +27,17 @@
 | 方向切换 | 宿主未提供方向回调时，WPR 调用 FNA `FNAPlatform.RequestOrientationChange(game, orientation)` 完成 SDK 等价的方向切换（翻转后缓冲尺寸 → 更新 `GameWindow.CurrentOrientation` → `Reset` → 触发 `OrientationChanged`），游戏据此切换界面横竖屏布局 |
 | 音频 | **FAudio** + **theorafile**；启动前用 `libwprconv.so`（极简 FFmpeg）把游戏 WMA 音乐就地转成 OGG；切后台挂起 OHOS AudioRenderer 释放焦点，来电/系统音频中断期间不抢音，回前台才恢复 |
 | 前后台生命周期 | `EntryAbility` 与页面可见性经 `AppStorage` 合并同步到 SDL：切后台停帧并暂停 FAudio、释放音频焦点；回前台恢复并调用 `game.ResetElapsedTime()` 避免首帧 dt 跳变；退出前先唤醒被暂停的游戏线程以兼容 A1 退出协议；被系统回收后重新进入不崩 |
-| 沙箱 | `IsolatedStorageFile` / `IsolatedStorageFileStream` 由 `WPR.WindowsCompability` 实现；`HOME`/`XDG_*` 指向应用沙箱 `files/wpr/` |
-| 体验 | 游戏图标、运行状态文件（`runtime_status.txt`：`STARTING/RUNNING/EXITED/ERROR:分类提示`）、成就解锁 `notifications.jsonl` → ArkUI toast、错误分类提示 |
-| 内置运行时 | 托管运行时（WPR 适配 DLL + Mono BCL/Facades，154+134 个文件，约 46 MB）随 HAP `rawfile/wpr_runtime` 内置，首次启动或 `RUNTIME_PAYLOAD_VERSION` 变化时解包到 `files/wpr/runtime` |
+| 沙箱 | `IsolatedStorageFile` / `IsolatedStorageFileStream` 由 `WPR.WindowsCompability` 实现；`HOME`/`XDG_*` 指向应用沙箱 `files/wpr/`；存档与成就按 `ProductId` 隔离 |
+| 导入安全 | 导入确认前完成 ZIP 结构、加密位、DRM 标记、清单、RuntimeType、入口程序集校验（`E_*` 错误码 + 中文建议）；解压前拒绝路径穿越、绝对路径、非法文件名、重名/大小写冲突、条目数/总大小超限、压缩比异常（zip bomb），解压时逐条 CRC32 校验；失败或取消自动清理半成品目录 |
+| 安装体验 | 确认弹窗显示标题/版本/入口/文件数/大小与**解压后所需空间**，同 ProductID 提示覆盖，空间不足预检；安装进度可**取消**；安装/卸载/启动互斥 |
+| 存储与卸载 | 首页「存储」弹窗显示运行时副本、游戏、其他占用与可用空间，可「重建运行时」「清理游戏日志」；卸载前二次确认（显示将释放空间，可选「同时删除存档与成就」），运行中的游戏不可卸载 |
+| 关于与诊断 | 首页「关于」弹窗显示版本/versionCode/构建 commit 与时间/运行时负载版本、更新日志、第三方许可、隐私说明；「导出诊断」经系统文件选择器打包 `runtime_status.txt`、`crash.log`、设备与构建信息、各游戏 `game.log*`、成就摘要 |
+| 游戏内覆盖层 | 游戏运行中左上角「菜单」胶囊唤出半透明面板：继续游戏、音量（应用级 0–100%）、FPS 显示开关（FNA 每秒写入 `fps.txt`，右上角实时显示）、退出游戏（走退出确认）；成就 toast 与 FPS 显示位于安全区且透传触控，不拦截游戏操作 |
+| 应用列表管理 | 按名称搜索（标题/发行商/作者/ProductID）、按名称或最近运行排序；卡片显示运行状态（运行中/已就绪）、占用空间、上次运行时间 |
+| 成就中心 | 首页「成就」弹窗按游戏汇总已解锁/总数与 G 分，列出每个成就的名称、描述、G 分、解锁时间与状态；成就持久化在 `Database/achievements.json`，toast 排队展示；支持清除全部成就数据，卸载时可联动删除该游戏成就 |
+| WP 能力适配 | `VibrateController` 振动（写入通知流 → ArkUI `@ohos.vibrator`）；`Guide.BeginShowMessageBox` / `BeginShowKeyboardInput` / `MessageBox.Show` 经文件桥接到 ArkUI 覆盖对话框（游戏线程阻塞等待响应，带超时兜底）；`StorageDeviceSelector`、社交/商店入口、`DelayNotifications` 等为显式降级（返回默认值/空操作，不抛异常）；游戏线程固定 `CultureInfo.InvariantCulture` 解析数字与日期 |
+| 体验 | 游戏图标、运行状态文件（`runtime_status.txt`：`STARTING/RUNNING/EXITED/ERROR:分类提示`）、成就解锁 `notifications.jsonl` → ArkUI toast、错误分类提示、上次崩溃横幅与导出 |
+| 内置运行时 | 托管运行时（WPR 适配 DLL + Mono BCL/Facades，154+134 个文件，约 46 MB）随 HAP `rawfile/wpr_runtime` 内置；负载版本由内容哈希自动生成（`scripts/gen_payload_version.py`），首次启动或负载变化时异步解包到 `files/wpr/runtime` |
 
 ## 目录结构
 
@@ -50,9 +58,17 @@ native/build-mono-ohos.sh     Mono 6.12 OHOS 交叉编译脚本
 native/build-fna-ohos.sh      FNA3D + FAudio OHOS 交叉编译脚本
 native/build-host-ohos.sh     宿主 libwprhost.so 交叉编译脚本
 native/wpr_conv.c             libwprconv.so 源码（FFmpeg WMA→OGG）
+native/relink-ffmpeg.sh       FFmpeg LGPL 合规重链接脚本（重建 libwprconv.so）
 testgame/                自建 XNA 冒烟测试游戏源码
-docs/screenshots/        真机截图
+tests/unit/              主机单测（XAP 校验夹具 + ZIP 安全断言 + 结果比对）
+scripts/                 负载版本生成（gen_payload_version.py）、发版（release/）、设备冒烟（e2e/）、性能与长稳（perf/、soak/）
+docs/                    架构、错误码、排障、兼容性矩阵、性能基线、Soak 报告、CHANGELOG、发版清单、截图
+.github/                 CI / Release workflows、Issue 模板、PR 模板
+THIRD-PARTY-NOTICES.md   第三方组件声明（组件/版本/来源/许可/修改点）
+LICENSES/                第三方许可证原文（MIT、zlib、MS-PL、BSD-3、LGPL-2.1、Mono 等）
 ```
+
+文档入口：[架构说明](docs/architecture.md) · [排障指南](docs/troubleshooting.md) · [错误码](docs/error-codes.md) · [兼容性矩阵](docs/compatibility.md) · [渲染覆盖](docs/render-coverage.md) · [设备与 GPU 矩阵](docs/device-matrix.md) · [音频栈](docs/audio.md) · [输入矩阵](docs/input-matrix.md) · [性能基线](docs/performance.md) · [长稳报告](docs/soak-report.md) · [安全审计](docs/security-audit.md) · [发布签名](docs/release-signing.md) · [更新日志](docs/CHANGELOG.md) · [发版清单](docs/release-checklist.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD-PARTY-NOTICES.md)
 
 ### 原生库（`hap/entry/libs/arm64-v8a/`）
 
@@ -96,7 +112,7 @@ docs/screenshots/        真机截图
 
 托管 DLL 从 `rawfile/wpr_runtime` 解包到沙箱，**修改后必须同时**：
 1. 将新 DLL 复制到 `hap/entry/src/main/resources/rawfile/wpr_runtime/`；
-2. 提升 `hap/entry/src/main/ets/service/RuntimeUnpacker.ets` 中的 `RUNTIME_PAYLOAD_VERSION`（否则设备端不会重新解包）。
+2. 运行 `python scripts/gen_payload_version.py` 重新生成 `hap/entry/src/main/ets/service/PayloadVersion.ets`（按内容哈希自动更新 `RUNTIME_PAYLOAD_VERSION`，不再手改；CI 用 `--check` 校验是否忘记）。
 
 ### 重新编译原生组件
 
@@ -111,15 +127,20 @@ docs/screenshots/        真机截图
 
 `hap/entry/src/main/resources/rawfile/wpr_runtime/` 由 WPR 适配程序集（`managed/Core` 各工程输出）与 Mono 4.5 BCL/Facades 组成。若需从零生成：准备 Mono 的 netstandard/4.5 BCL 与 `Facades/`，与编译好的 WPR.*.dll 一并放入该目录。
 
-## 本地单测（XAP 校验）
+## 测试与本地校验
 
-`tests/unit/` 是导入校验的主机单测：用合成的最小 XAP 夹具（无任何真实游戏数据）覆盖合法包与各类非法包（非 ZIP、空包、截断、PlayReady 封装、`WMAppPRHeader.xml`、加密标志、清单损坏、Silverlight/未知类型、缺字段、入口程序集缺失等 24 种）。需要 Linux/macOS 上的 `g++`（C++17）与 zlib：
+`tests/unit/` 是导入校验与 ZIP 安全的主机单测：用合成的最小 XAP 夹具（无任何真实游戏数据）覆盖合法包与各类非法包（非 ZIP、空包、截断、PlayReady 封装、`WMAppPRHeader.xml`、加密标志、清单损坏、Silverlight/未知类型、缺字段、入口程序集缺失、路径穿越、绝对路径、重名与大小写冲突、zip bomb 压缩比、条目数超限、非法 UTF-8 文件名等 31 种），并由 `test_zip_safety.cpp` 直接对 `zip_reader` 做 12 项断言（打开/校验、路径安全、CRC32 读写、解压、取消、目录清理）。需要 Linux/macOS 上的 `g++`（C++17）与 zlib：
 
 ```bash
-bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp（NDK API 用 shim 替代）→ 比对错误码
+bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp（NDK API 用 shim 替代）→ 比对错误码 → ZIP 安全断言
+python scripts/gen_payload_version.py --check     # 负载版本与 rawfile 一致
+python scripts/release/bump_version.py --print    # 当前版本/versionCode
 ```
 
-错误码定义与用户提示对照见 [`docs/error-codes.md`](docs/error-codes.md)。
+- 错误码定义与用户提示对照见 [`docs/error-codes.md`](docs/error-codes.md)。
+- 设备端冒烟：`python scripts/e2e/smoke_device.py`（环境变量见脚本顶部与 `docs/troubleshooting.md`）。
+- 性能采集与长稳：`scripts/perf/`、`scripts/soak/`，结果写入 [`docs/performance.md`](docs/performance.md)、[`docs/soak-report.md`](docs/soak-report.md)。
+- CI：`.github/workflows/ci.yml` 执行上述单测、生成文件校验、补丁检查和托管构建；打 tag 触发 `release.yml`。
 
 ## 使用
 
@@ -130,11 +151,11 @@ bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp�
 2. 点「导入 XAP」，选择已解密的 WP7/8 XAP（系统文件选择器）。
 3. 确认解析结果（名称/版本/入口/文件数/大小），等待安装完成（列表出现图标）。
 4. 点「启动」进入游戏（应用内 XComponent 全屏呈现；触控映射到游戏 480×800/800×480 逻辑窗口）。
-5. 游戏运行中可点左上角半透明「退出」胶囊或按系统返回键，弹出「继续游戏 / 退出」确认框（不会直接杀进程或退出宿主）；确认退出后走正常会话收尾（子 AppDomain 卸载、SDL 资源释放）回到列表，返回列表也可再点「卸载」游戏目录。
+5. 游戏运行中可点左上角半透明「退出」胶囊或按系统返回键，弹出「继续游戏 / 退出」确认框（不会直接杀进程或退出宿主）；确认退出后走正常会话收尾（子 AppDomain 卸载、SDL 资源释放）回到列表，返回列表也可再点「卸载」游戏目录（二次确认，可选同时删除存档与成就）。首页顶部「存储」可查看占用/重建运行时/清理游戏日志，「关于」可查看版本、更新日志、第三方许可与导出诊断。
 
 ## 权限与隐私
 
-- **不申请任何系统权限**：`module.json5` 的 `requestPermissions` 为空。导入 XAP 使用系统文件选择器（`DocumentViewPicker`），文件访问由系统按次授权，无需媒体/存储权限；振动等能力将来接入时才会按需补充 `ohos.permission.VIBRATE`。
+- **仅申请一项普通权限**：`ohos.permission.VIBRATE`（normal 级别，用于 `VibrateController` 的触感反馈，C7 接入；无需用户弹窗授权）。导入 XAP 使用系统文件选择器（`DocumentViewPicker`），文件访问由系统按次授权，无需媒体/存储权限；不申请网络、位置、相机、麦克风等任何其它权限。
 - **不联网**：未声明 `INTERNET` 等网络权限，应用与所运行的游戏不联网；无遥测、统计、崩溃上报或广告 SDK。
 - **数据只在沙箱内**：游戏安装目录位于应用沙箱 `files/wpr/apps/<productId>`，游戏文件存档与 `IsolatedStorageSettings` 按游戏 ProductId 隔离写入 `files/wpr/IsolatedStore/<ProductId>/AppFiles/`（首次访问自动从早期版本的公共 `IsolatedStorage` 目录做非覆盖式迁移；设置项每次修改即原子写穿落盘，不依赖析构时机），成就/通知/日志位于 `files/wpr`；卸载应用时删除对应沙箱数据。
 - **诊断日志仅本地保存**（`game.log`、`runtime_status.txt` 等），不会自动上传；只有用户主动导出时才离开设备（路线图 E5）。
@@ -147,24 +168,26 @@ bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp�
 - 屏幕为固定全屏 surface + 游戏后缓冲等比居中（不旋转物理屏幕）；游戏逻辑按横/竖屏自行绘制由方向事件驱动。
 - WMA 音乐为首次启动时就地转换（数秒~20 秒），之后直接启动。
 - 成就以 JSONL 通知 + toast 呈现；无在线成就/商店/联网服务。
-- 字体/输入法软键盘、震动、传感器等 WP 特定能力未完整实现。
+- 手柄（GameControllerKit）、外接键鼠、多点手势需按 `docs/input-matrix.md` 的 InputProbe 清单在具备外设时逐项验收；软键盘文本输入已接通 `TextInputBridge`；振动与 `Guide` 消息框已接入（见 C7），传感器（加速度计）为固定默认值降级。
+- 界面文案目前为中文优先（资源文件已提供 `zh_CN`/`en_US` 的应用名与权限说明，完整界面双语见路线图 E6）。
 
 ## 许可与第三方组件
 
-本项目自有代码（ArkTS 壳、NAPI 安装器、WPR 适配层、宿主、脚本）以 MIT 许可发布。随附或依赖的第三方组件及其许可：
+本项目自有代码（ArkTS 壳、NAPI 安装器、WPR 适配层、宿主、脚本与文档）以 **MIT** 许可发布（`LICENSES/MIT.txt`）。随附或依赖的第三方组件逐项登记在 **[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)**（组件、版本、来源、许可、仓库/HAP 位置、修改点），许可证原文位于 **[`LICENSES/`](LICENSES/)**：
 
 | 组件 | 许可 | 说明 |
 |---|---|---|
-| WPR | 见上游 [8212369/WPR](https://github.com/8212369/WPR) | 运行器托管层基线 |
-| FNA / FNA3D / FAudio / MojoShader | MS-PL / zlib | 图形音频运行时（含修改补丁，已标注） |
-| SDL2 | zlib | OHOS fork（含修改补丁） |
-| Mono | MIT / LGPL（部分库） | 6.12 运行时与 BCL/Facades |
-| FFmpeg 6.1.1 | **LGPL-2.1+** | 仅 `libwprconv.so` 静态链接极简配置（asf demuxer、wmav1/2/wmapro 解码、vorbis 编码、ogg 封装），动态加载、可独立替换；源码 `native/wpr_conv.c`，按 LGPL 提供重链接说明：以相同配置构建 FFmpeg 后与 `wpr_conv.c` 链接为 `libwprconv.so` 即可 |
-| theorafile / libogg / libvorbis | zlib/BSD | OGG 解码 |
-| zlib | zlib | |
-| Mono.Cecil / Newtonsoft.Json | MIT | IL 补丁 / JSON（若随负载分发） |
+| WPR | 见上游 [8212369/WPR](https://github.com/8212369/WPR) | 运行器托管层基线（未再分发上游二进制） |
+| FNA | MS-PL | `FNA.dll`，修改见 `patches/fna-ohos.patch` |
+| FNA3D / MojoShader / FAudio / Theorafile / SDL2 / zlib | zlib | 原生图形/音频库与 SDL2 OHOS fork（修改见 `patches/`） |
+| Mono 6.12 | 运行时 LGPL-2.1（部分库）/ BCL MIT | `libmonosgen-2.0.so` 为独立动态库，可按 `native/build-mono-ohos.sh` 重建替换 |
+| FFmpeg 6.1.1 | **LGPL-2.1+** | 仅 `libwprconv.so` 以极简配置静态链接；重链接脚本 [`native/relink-ffmpeg.sh`](native/relink-ffmpeg.sh) |
+| libogg / libvorbis / libtheora | BSD-3-Clause | 静态链接进 `libtheorafile.so`（vorbis 编码使用 FFmpeg 原生编码器） |
+| Mono.Cecil / Newtonsoft.Json / SharpZipLib | MIT | 托管负载程序集（原样分发） |
 
-若你需要完全符合 LGPL 的 FFmpeg 重链接材料，请按 `native/wpr_conv.c` 与 FFmpeg 6.1.1 官方源码自行构建（配置：`--disable-everything --disable-programs --disable-asm --disable-network`，启用 `asf` demuxer、`wmav1/wmav2/wmapro` decoder、`vorbis` encoder、`ogg` muxer、`avformat/avcodec/avutil/swresample`）。
+合规要点（完整说明见 `THIRD-PARTY-NOTICES.md`）：
+- **FFmpeg（LGPL-2.1+）**：`libwprconv.so` 仅启用 `asf` demuxer、`wmav1/wmav2/wmapro` 解码、`vorbis` 编码、`ogg` 封装与 `avformat/avcodec/avutil/swresample`，未启用 GPL 组件；WPR 侧源文件仅 `native/wpr_conv.c`（通过 `dlopen` 动态加载，可独立替换）。设置 `FFMPEG_SRC`、`SYSROOT`、`CC` 后执行 `bash native/relink-ffmpeg.sh`，即可用修改后的 FFmpeg 6.1.1 以相同 configure 参数重建并重链接出新的 `libwprconv.so`。
+- **Mono（LGPL-2.1 运行时）**：`libmonosgen-2.0.so` 以独立动态库随 HAP 分发，宿主通过公开 `mono_*` 符号与约定的 SONAME 动态链接；构建脚本 `native/build-mono-ohos.sh` 与宿主源码 `native/host/` 均随仓库提供，可按需重建替换后重新签名。
 
 ## 致谢
 

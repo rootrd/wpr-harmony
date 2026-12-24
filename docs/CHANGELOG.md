@@ -20,7 +20,17 @@
 - **B6**：卸载二次确认（显示释放空间，可选同时删除存档与成就）；运行中不可卸载。
 - **G6**：统一 SemVer 版本管理（`app.json5` / `BuildInfo.ets` / tag / Release 一致）、`CHANGELOG.md`、发版脚本 `scripts/release/release.sh` 与清单。
 - **G3**：主机单测扩展至 31 个 XAP 校验夹具 + 12 项 ZIP 安全断言；新增设备端冒烟脚本 `scripts/e2e/smoke_device.py`。
-- **G2**：GitHub Actions CI（单测、生成文件一致性、补丁格式、托管层构建）与 tag 发布草稿工作流。
+- **G2**：GitHub Actions CI（单测、生成文件一致性、补丁格式、治理文档与许可文件、FNA 补丁校验、托管层构建）与 tag 发布草稿工作流。
+- **C3/F2 导入安全**：ZIP 条目校验（路径穿越、绝对路径、非法 UTF-8/控制字符、重名与大小写冲突、条目数/单条目/总大小上限、压缩比 zip bomb）、逐条目 CRC32 校验、`E_ZIP_UNSAFE` 中文提示；失败/取消自动清理半成品目录。
+- **B5/B3 安装与存储**：安装中可取消；确认弹窗显示解压后大小与覆盖提示；可用空间预检；「存储」弹窗显示运行时/游戏/日志/可用空间并可重建运行时、清理日志。
+- **E4 游戏内覆盖层**：左上角「菜单」面板（继续游戏、音量 0–100%、FPS 显示开关、退出游戏）；FNA 每秒写入 `fps.txt` 供实时 FPS 显示；成就 toast 与 FPS 显示避让安全区并透传触控。
+- **E3 应用列表管理**：搜索（名称/发行商/作者/ProductID）、按名称或最近运行排序、卡片显示运行状态/占用空间/上次运行时间。
+- **C8 成就中心**：按游戏汇总与逐项成就列表（名称/描述/G 分/解锁时间/状态）、持久化读写 `Database/achievements.json`、清除全部成就、卸载联动删除该游戏成就。
+- **C7 WP 能力**：`VibrateController` 振动（通知流 → `@ohos.vibrator`，声明 `ohos.permission.VIBRATE`）；`Guide` 消息框/输入框与 `MessageBox.Show` 经 `ui_request.json`/`ui_response.json` 桥接到 ArkUI 覆盖对话框；`StorageDeviceSelector` 与社交入口显式降级；游戏线程固定 `InvariantCulture`。
+- **F4 许可合规**：新增 `THIRD-PARTY-NOTICES.md`、`LICENSES/`（MIT、zlib、MS-PL、BSD-3、LGPL-2.1、Mono、FNA3D、FAudio、SDL2、Theorafile、libogg/libvorbis/libtheora）与 FFmpeg 重链接脚本 `native/relink-ffmpeg.sh`。
+- **G4 文档**：新增 `docs/architecture.md`（含 Mermaid 分层/时序图）、`docs/troubleshooting.md`、`CONTRIBUTING.md`、Issue/PR 模板，以及 C1/C4/D4/C5/C6/D1/D6/F3/F5/G7 的矩阵与审计文档。
+- **A3/D3**：监听窗口尺寸变化刷新安全区避让；列表与覆盖层按系统避让区（`TYPE_SYSTEM`）偏移。
+- **测试工具**：`scripts/perf/collect_perf.py`（冷启/启动/FPS/PSS/CPU）、`scripts/soak/run_soak.py`（longrun/launchcycle/bgfg/touch）。
 
 ## [0.1.0] - 2026-12-23
 

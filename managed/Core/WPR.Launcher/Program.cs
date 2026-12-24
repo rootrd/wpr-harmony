@@ -66,6 +66,16 @@ namespace WPR.Launcher
             string dataRootForStatus = "";
             try
             {
+                // C7: fixed culture policy. Number/date parsing and formatting in game code must not
+                // depend on the device locale (e.g. decimal comma); UI resources still follow the system.
+                try
+                {
+                    System.Globalization.CultureInfo.DefaultThreadCurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+                    System.Threading.Thread.CurrentThread.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+                }
+                catch
+                {
+                }
                 EnsureApplicationIdentity();
                 installDir = installDir.TrimEnd('/');
                 Console.WriteLine("[WPR.Launcher] installDir=" + installDir + " entry=" + entryPoint + " runtime=" + runtimeDir);

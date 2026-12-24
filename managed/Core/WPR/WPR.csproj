@@ -19,6 +19,6 @@
     <ProjectReference Include="../Microsoft.Device.Sensors/Microsoft.Devices.Sensors.csproj" />
     <ProjectReference Include="../System.Device/System.Device.csproj" />
     <ProjectReference Include="../Microsoft.Xna.Framework.GamerServices/Microsoft.Xna.Framework.GamerServices.csproj" />
-    <ProjectReference Include="../../fna-src/FNA.Core.csproj" />
+    <ProjectReference Include="../../../fna-src/FNA.Core.csproj" />
   </ItemGroup>
 </Project>

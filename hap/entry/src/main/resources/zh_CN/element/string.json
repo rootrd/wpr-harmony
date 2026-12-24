@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "WP7-8 XNA 运行器" },
+    { "name": "EntryAbility_desc", "value": "WP7-8 XNA 运行器" },
+    { "name": "EntryAbility_label", "value": "WPR 运行器" },
+    { "name": "vibrate_reason", "value": "用于游戏触感振动反馈" }
+  ]
+}

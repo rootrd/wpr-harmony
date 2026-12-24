@@ -1,0 +1,86 @@
+name: 问题反馈 / Bug report
+description: 报告崩溃、黑屏、兼容性或安装问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        反馈兼容性问题前请先运行「关于 → 导出诊断」，附上诊断包内容（`runtime_status.txt`、`crash.log`、`game.log`）。**不要上传游戏本体或任何受版权保护的文件。**
+  - type: input
+    id: app-version
+    attributes:
+      label: 应用版本
+      description: 关于页显示的版本号、versionCode 与构建 commit
+      placeholder: "0.2.0 / 1000200 / a42b76e"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备与系统
+      placeholder: "MatePad Air / HarmonyOS API 26 / Maleoon 920"
+    validations:
+      required: true
+  - type: dropdown
+    id: build-type
+    attributes:
+      label: 构建类型
+      options:
+        - release
+        - debug
+        - 不确定
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: 问题类别
+      options:
+        - 导入 / 安装（含错误码拒绝 E_*）
+        - 启动失败 / 黑屏
+        - 运行中崩溃
+        - 渲染 / 画面
+        - 音频
+        - 输入（触摸 / 手柄 / 键盘 / 软键盘）
+        - 前后台 / 退出 / 收尾
+        - 存储 / 卸载 / 存档
+        - 构建 / 发版 / CI
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 导入 ...
+        2. 点击启动 ...
+        3. 观察 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 / 实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 诊断信息
+      description: runtime_status.txt 的内容、错误码、crash.log 摘要或导出诊断包的文件清单
+      render: text
+  - type: input
+    id: game
+    attributes:
+      label: 涉及的游戏类型
+      description: 仅填写游戏名称/发行信息即可，请勿附游戏文件
+      placeholder: "例：WP7 XNA 4.0 解谜类（已解密 XAP）"
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我使用的是已购买的已解密 XAP，未附上任何游戏本体文件
+          required: true

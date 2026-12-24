@@ -13,6 +13,6 @@
     <ProjectReference Include="../WPR/WPR.csproj" />
     <ProjectReference Include="../WPR.Common/WPR.Common.csproj" />
     <ProjectReference Include="../WPR.XnaCompabilityPatch/WPR.XnaCompability.csproj" />
-    <ProjectReference Include="../../fna-src/FNA.Core.csproj" />
+    <ProjectReference Include="../../../fna-src/FNA.Core.csproj" />
   </ItemGroup>
 </Project>

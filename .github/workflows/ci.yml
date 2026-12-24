@@ -32,13 +32,23 @@ jobs:
             grep -q '^diff --git ' "$p"
             echo "ok $p ($(wc -l < "$p") lines)"
           done
-      - name: Required governance docs exist (F4/G4)
+      - name: Required governance docs and licenses exist (F4/G4)
         run: |
           test -s THIRD-PARTY-NOTICES.md
           test -s docs/architecture.md
           test -s docs/troubleshooting.md
           test -s docs/CHANGELOG.md
+          test -s docs/compatibility.md
+          test -s docs/performance.md
+          test -s docs/soak-report.md
+          test -s docs/release-checklist.md
+          test -s docs/error-codes.md
           test -s CONTRIBUTING.md
+          for f in MIT.txt zlib.txt MS-PL.txt BSD-3-Clause.txt LGPL-2.1.txt Mono.txt FNA3D.txt FAudio.txt SDL2.txt Theorafile.txt; do
+            test -s "LICENSES/$f"
+          done
+      - name: FFmpeg relink script is runnable shell
+        run: bash -n native/relink-ffmpeg.sh
 
   managed:
     runs-on: ubuntu-latest
@@ -47,6 +57,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - name: Fetch FNA (WPR fork) and apply patch (G2/F4)
+        run: |
+          git clone --filter=blob:none https://github.com/8212369/fna.git fna-src
+          cd fna-src
+          git checkout 5819209
+          cd ..
+          patch -p1 -d fna-src --dry-run < patches/fna-ohos.patch
+          patch -p1 -d fna-src < patches/fna-ohos.patch
       - name: Build WPR managed layer (netstandard2.0)
         run: dotnet build managed/Core/WPR.Launcher/WPR.Launcher.csproj -c Release -p:RestoreSources="https://api.nuget.org/v3/index.json"
       - name: Build test game

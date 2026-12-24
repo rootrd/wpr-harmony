@@ -44,7 +44,10 @@ def status():
 
 
 def crash():
-    return sh("cat", SB + "/crash.log").strip()
+    out = sh("cat", SB + "/crash.log").strip()
+    if "No such file" in out or "not found" in out or "没有那个文件" in out or "不存在" in out:
+        return ""
+    return out
 
 
 def dump_ui():

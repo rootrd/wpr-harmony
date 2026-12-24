@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 排障指南 / Troubleshooting
+    url: https://github.com/rootrd/wpr-harmony/blob/main/docs/troubleshooting.md
+    about: 构建失败、启动黑屏、错误码含义等常见问题先看这里
+  - name: 错误码对照表
+    url: https://github.com/rootrd/wpr-harmony/blob/main/docs/error-codes.md
+    about: 导入/启动被拒绝时显示的错误码说明与建议

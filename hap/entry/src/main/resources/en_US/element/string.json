@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "Windows Phone 7/8 XNA game runner" },
+    { "name": "EntryAbility_desc", "value": "Windows Phone 7/8 XNA game runner" },
+    { "name": "EntryAbility_label", "value": "WPR Runner" },
+    { "name": "vibrate_reason", "value": "Haptic feedback while playing games" }
+  ]
+}

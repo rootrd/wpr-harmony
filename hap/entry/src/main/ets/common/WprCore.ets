@@ -131,6 +131,39 @@ export interface InstalledApp {
   patchedVersion: number;
   wmaCount: number;
   assemblyParts: AssemblyPart[];
+  lastLaunchTime?: string;
+}
+
+export interface AchievementItem {
+  key: string;
+  name: string;
+  description: string;
+  howToEarn: string;
+  gamerScore: number;
+  isEarned: boolean;
+  earnedTime: string;
+}
+
+export interface AchievementGroup {
+  productId: string;
+  title: string;
+  earned: number;
+  total: number;
+  earnedScore: number;
+  totalScore: number;
+  items: AchievementItem[];
+}
+
+interface RawAchievement {
+  Id?: number;
+  Description?: string;
+  EarnedDateTime?: string;
+  GamerScore?: number;
+  HowToEarn?: string;
+  IsEarned?: boolean;
+  Key?: string;
+  Name?: string;
+  OwnProductId?: string;
 }
 
 export class WprCore {
@@ -707,5 +740,158 @@ export class WprCore {
         // ignore
       }
     }
+  }
+
+  // ------------------------------------------------------- C8: achievements
+
+  static achievementsPath(): string {
+    return WprCore.dataDir() + '/Database/achievements.json';
+  }
+
+  private static writeTextAtomic(path: string, text: string): void {
+    const tmp = path + '.tmp';
+    const fd = fileIo.openSync(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+    try {
+      fileIo.writeSync(fd.fd, text);
+    } finally {
+      fileIo.closeSync(fd);
+    }
+    try {
+      if (fileIo.accessSync(path)) fileIo.unlinkSync(path);
+    } catch (err) {
+      // ignore
+    }
+    fileIo.renameSync(tmp, path);
+  }
+
+  static readAchievementRows(): RawAchievement[] {
+    try {
+      const p = WprCore.achievementsPath();
+      if (!fileIo.accessSync(p)) return [];
+      const parsed = JSON.parse(fileIo.readTextSync(p)) as RawAchievement[];
+      return parsed !== null && parsed !== undefined ? parsed : [];
+    } catch (err) {
+      return [];
+    }
+  }
+
+  // C8: durable local achievements grouped per game (name, description, G, unlock time).
+  static loadAchievements(apps: InstalledApp[]): AchievementGroup[] {
+    const rows = WprCore.readAchievementRows();
+    const groups: AchievementGroup[] = [];
+    const titleOf = (pid: string): string => {
+      for (const a of apps) {
+        if (a.productId === pid) return a.title;
+      }
+      return pid;
+    };
+    const order: string[] = [];
+    for (const a of apps) order.push(a.productId);
+    for (const r of rows) {
+      const pid = r.OwnProductId ?? '';
+      if (pid.length === 0) continue;
+      if (order.indexOf(pid) < 0) order.push(pid);
+    }
+    for (const pid of order) {
+      const items: AchievementItem[] = [];
+      let earned = 0;
+      let total = 0;
+      let earnedScore = 0;
+      let totalScore = 0;
+      let matched = false;
+      for (const r of rows) {
+        if ((r.OwnProductId ?? '') !== pid) continue;
+        matched = true;
+        const isEarned = r.IsEarned === true;
+        const score = typeof r.GamerScore === 'number' ? r.GamerScore : 0;
+        const time = (r.EarnedDateTime !== undefined && r.EarnedDateTime !== null) ? r.EarnedDateTime : '';
+        const key = r.Key ?? '';
+        const name = (r.Name !== undefined && r.Name.length > 0) ? r.Name : key;
+        items.push({
+          key: key,
+          name: name,
+          description: (r.Description !== undefined && r.Description !== null) ? r.Description : '',
+          howToEarn: (r.HowToEarn !== undefined && r.HowToEarn !== null) ? r.HowToEarn : '',
+          gamerScore: score,
+          isEarned: isEarned,
+          earnedTime: time
+        });
+        total += 1;
+        totalScore += score;
+        if (isEarned) {
+          earned += 1;
+          earnedScore += score;
+        }
+      }
+      if (!matched) continue;
+      groups.push({
+        productId: pid,
+        title: titleOf(pid),
+        earned: earned,
+        total: total,
+        earnedScore: earnedScore,
+        totalScore: totalScore,
+        items: items
+      });
+    }
+    return groups;
+  }
+
+  // Remove all achievements of one game (used by uninstall "delete save & achievements").
+  static deleteAchievementsFor(productId: string): void {
+    try {
+      const rows = WprCore.readAchievementRows();
+      const kept = rows.filter((r: RawAchievement) => (r.OwnProductId ?? '') !== productId);
+      if (kept.length !== rows.length) {
+        WprCore.writeTextAtomic(WprCore.achievementsPath(), JSON.stringify(kept));
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'deleteAchievementsFor failed: %{public}s', String(err));
+    }
+    try {
+      const legacy = WprCore.dataDir() + '/achievements/' + productId + '.json';
+      if (fileIo.accessSync(legacy)) fileIo.unlinkSync(legacy);
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  // Settings: clear every game's achievement data (and legacy per-game files).
+  static clearAllAchievements(): void {
+    try {
+      WprCore.writeTextAtomic(WprCore.achievementsPath(), '[]');
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'clearAllAchievements failed: %{public}s', String(err));
+    }
+    try {
+      const dir = WprCore.dataDir() + '/achievements';
+      if (fileIo.accessSync(dir)) {
+        for (const f of fileIo.listFileSync(dir)) {
+          try {
+            fileIo.unlinkSync(dir + '/' + f);
+          } catch (err) {
+            // ignore
+          }
+        }
+      }
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  // E4: latest FPS value written by FNA (fps.txt in data root), -1 when unavailable.
+  static readFps(): number {
+    try {
+      const p = WprCore.dataDir() + '/fps.txt';
+      if (!fileIo.accessSync(p)) return -1;
+      const txt = fileIo.readTextSync(p);
+      const m = txt.match(/"fps"\s*:\s*([0-9.]+)/);
+      if (m !== null && m.length > 1) {
+        return Number.parseFloat(m[1]);
+      }
+    } catch (err) {
+      // ignore
+    }
+    return -1;
   }
 }

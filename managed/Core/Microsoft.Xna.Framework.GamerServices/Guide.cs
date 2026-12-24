@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Linq;
+using Microsoft.Xna.Framework.Storage;
 
 namespace Microsoft.Xna.Framework.GamerServices
 {
@@ -14,6 +15,14 @@ namespace Microsoft.Xna.Framework.GamerServices
 
         static Guide() {
             IsVisible = false;
+            // C7: route Guide dialogs to the ArkTS overlay via the file bridge when the host
+            // (or a test) has not installed its own handlers.
+            if (ShowMessageBoxFunc == null) {
+                ShowMessageBoxFunc = GuideDialogs.ShowMessageBox;
+            }
+            if (ShowInputBoxFunc == null) {
+                ShowInputBoxFunc = GuideDialogs.ShowInputBox;
+            }
         }
 
         public static IAsyncResult BeginShowKeyboardInput(PlayerIndex player, string title, string description, string defaultText, AsyncCallback callback, object state)
@@ -76,27 +85,33 @@ namespace Microsoft.Xna.Framework.GamerServices
 
         public static IAsyncResult BeginShowStorageDeviceSelector(AsyncCallback callback, object state)
         {
-            throw new NotImplementedException();
+            return Task.FromResult<StorageDevice?>(null); // C7: explicit degrade (no storage picker on OHOS)
         }
 
         public static IAsyncResult BeginShowStorageDeviceSelector(PlayerIndex player, AsyncCallback callback, object state)
         {
-            throw new NotImplementedException();
+            return Task.FromResult<StorageDevice?>(null); // C7: explicit degrade (no storage picker on OHOS)
         }
 
         public static IAsyncResult BeginShowStorageDeviceSelector(int sizeInBytes, int directoryCount, AsyncCallback callback, object state)
         {
-            throw new NotImplementedException();
+            return Task.FromResult<StorageDevice?>(null); // C7: explicit degrade (no storage picker on OHOS)
         }
 
         public static IAsyncResult BeginShowStorageDeviceSelector(PlayerIndex player, int sizeInBytes, int directoryCount, AsyncCallback callback, object state)
         {
-            throw new NotImplementedException();
+            return Task.FromResult<StorageDevice?>(null); // C7: explicit degrade (no storage picker on OHOS)
         }
 
         public static void DelayNotifications(TimeSpan delay)
         {
-            throw new NotImplementedException();
+            // C7: explicit no-op degrade.
+        }
+
+        public static StorageDevice? EndShowStorageDeviceSelector(IAsyncResult result)
+        {
+            // C7: explicit degrade; storage selector always yields null.
+            return null;
         }
 
         public static string EndShowKeyboardInput(IAsyncResult result)
@@ -111,57 +126,57 @@ namespace Microsoft.Xna.Framework.GamerServices
 
         public static void ShowComposeMessage(PlayerIndex player, string text, IEnumerable<Gamer> recipients)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowFriendRequest(PlayerIndex player, Gamer gamer)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowFriends(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowGameInvite(PlayerIndex player, IEnumerable<Gamer> recipients)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowGamerCard(PlayerIndex player, Gamer gamer)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowMarketplace(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowMessages(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowParty(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowPartySessions(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowPlayerReview(PlayerIndex player, Gamer gamer)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowPlayers(PlayerIndex player)
         {
-            throw new NotImplementedException();
+            // C7: Xbox LIVE / shell UI entry points are explicit no-ops on OHOS.
         }
 
         public static void ShowSignIn(int paneCount, bool onlineOnly)
@@ -197,11 +212,11 @@ namespace Microsoft.Xna.Framework.GamerServices
         {
             get
             {
-                throw new NotImplementedException();
+                // C7: explicit degrade; notifications are drawn by the ArkTS shell.
+                return NotificationPosition.TopCenter;
             }
             set
             {
-                throw new NotImplementedException();
             }
         }
 

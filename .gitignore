@@ -1,3 +1,8 @@
 .DS_Store
 *.log
 tests/unit/build/
+/fna-src/
+managed/Core/*/bin/
+managed/Core/*/obj/
+managed/Core/*/obj_core/
+tests/unit/build/

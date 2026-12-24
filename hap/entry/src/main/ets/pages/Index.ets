@@ -1,7 +1,9 @@
 import promptAction from '@ohos.promptAction';
+import vibrator from '@ohos.vibrator';
+import audio from '@ohos.multimedia.audio';
 import {
   WprCore, InstalledApp, Manifest, ParseResult, InstallResult, InstallState,
-  RuntimeReport, LaunchResult, WmaConvertStatus
+  RuntimeReport, LaunchResult, WmaConvertStatus, AchievementGroup, AchievementItem
 } from '../common/WprCore';
 import common from '@ohos.app.ability.common';
 import fileIo from '@ohos.file.fs';
@@ -24,6 +26,23 @@ interface NotifPayload {
   name?: string;
   score?: number;
   description?: string;
+  action?: string;
+  ms?: number;
+}
+
+interface DialogResponse {
+  id: string;
+  button: number;
+  text: string;
+}
+
+interface DialogRequest {
+  id: string;
+  kind: string;
+  title: string;
+  text: string;
+  buttons: string[];
+  defaultText: string;
 }
 
 interface AchToastItem {
@@ -72,6 +91,19 @@ struct Index {
   @State private sessionPhase: string = 'idle'; // idle | starting | running | stopping
   @State private exitConfirmVisible: boolean = false;
   @State private pageVisible: boolean = true;
+  @State private topInset: number = 0;
+  @State private gameMenuVisible: boolean = false;
+  @State private fpsEnabled: boolean = false;
+  @State private fpsText: string = '';
+  @State private volumePct: number = 100;
+  @State private dialogReq: DialogRequest | null = null;
+  @State private dialogInput: string = '';
+  @State private searchText: string = '';
+  @State private sortRecent: boolean = false;
+  @State private showAchievements: boolean = false;
+  @State private achGroups: AchievementGroup[] = [];
+  @State private achClearArmed: boolean = false;
+  @State private sizeMap: Map<string, string> = new Map();
   private sdlPausedByLifecycle: boolean = false;
   private activeProductId: string = '';
   private releaseInProgress: boolean = false;
@@ -86,6 +118,10 @@ struct Index {
   private achTimer: number = -1;
   private notifLinesSeen: number = 0;
   private achQueue: AchToastItem[] = [];
+  private fpsTimer: number = -1;
+  private dialogShownId: string = '';
+  private volBase: number = -1;
+  private mainWindow: window.Window | null = null;
 
   aboutToAppear(): void {
     WprCore.ensureDirs();
@@ -98,6 +134,12 @@ struct Index {
       this.crashBanner = this.crashHeadline(crash);
     }
     this.scheduleIdlePreconvert(1200);
+    this.updateSafeArea();
+  }
+
+  aboutToDisappear(): void {
+    this.stopFpsTimer();
+    this.unwatchWindow();
   }
 
   // A2: unify ability lifecycle (AppStorage) and page visibility so the native
@@ -105,6 +147,7 @@ struct Index {
   onPageShow(): void {
     this.pageVisible = true;
     this.syncSdlVisibility();
+    this.updateSafeArea();
   }
 
   onPageHide(): void {
@@ -443,12 +486,7 @@ struct Index {
     WprCore.removeRecursive(app.installDir);
     if (deleteSave) {
       WprCore.removeRecursive(this.uninstallSaveDir(app));
-      try {
-        const ach = WprCore.dataDir() + '/achievements/' + app.productId + '.json';
-        if (fileIo.accessSync(ach)) fileIo.unlinkSync(ach);
-      } catch (err) {
-        // ignore
-      }
+      WprCore.deleteAchievementsFor(app.productId);
     }
     const next = this.apps.filter((a: InstalledApp) => a.productId !== app.productId);
     this.apps = next;
@@ -670,6 +708,10 @@ struct Index {
       this.notifLinesSeen = i + 1;
       try {
         const obj = JSON.parse(line) as NotifPayload;
+        if (obj.type === 'vibrate') {
+          this.handleVibrate(obj.action ?? '', typeof obj.ms === 'number' ? obj.ms : 0);
+          continue;
+        }
         if (obj.type !== undefined && obj.type !== 'achievement') continue;
         const name = (obj.name !== undefined && obj.name.length > 0) ? obj.name
           : ((obj.key !== undefined && obj.key.length > 0) ? obj.key : '成就');
@@ -683,6 +725,295 @@ struct Index {
       }
     }
     this.pumpAchievementToast();
+    this.pollUiRequest();
+  }
+
+  // ---------------------------------------------------------------- C7: vibrate & dialogs
+
+  private handleVibrate(action: string, ms: number): void {
+    try {
+      if (action === 'stop') {
+        vibrator.stopVibration().catch(() => {});
+      } else if (action === 'start' && ms > 0) {
+        const effect: vibrator.VibrateTime = { type: 'time', duration: Math.min(ms, 10000) };
+        const attr: vibrator.VibrateAttribute = { id: 0, usage: 'touch' };
+        vibrator.startVibration(effect, attr).then(() => {}).catch(() => {});
+      }
+    } catch (err) {
+      // vibration is best-effort
+    }
+  }
+
+  private pollUiRequest(): void {
+    if (this.dialogReq !== null) return;
+    const path = WprCore.dataDir() + '/ui_request.json';
+    try {
+      if (!fileIo.accessSync(path)) return;
+      const raw = fileIo.readTextSync(path);
+      if (raw.length === 0) return;
+      const req = JSON.parse(raw) as DialogRequest;
+      if (req === null || req === undefined || req.id === undefined || req.id.length === 0) return;
+      if (req.id === this.dialogShownId) return;
+      this.dialogShownId = req.id;
+      req.kind = req.kind !== undefined && req.kind !== null ? req.kind : 'messagebox';
+      req.buttons = req.buttons !== undefined && req.buttons !== null ? req.buttons : [];
+      req.defaultText = req.defaultText !== undefined && req.defaultText !== null ? req.defaultText : '';
+      req.title = req.title !== undefined && req.title !== null ? req.title : '';
+      req.text = req.text !== undefined && req.text !== null ? req.text : '';
+      this.dialogInput = req.defaultText;
+      this.dialogReq = req;
+    } catch (err) {
+      // partial/invalid file: retry on next poll
+    }
+  }
+
+  private dialogButtons(): string[] {
+    const d = this.dialogReq;
+    if (d === null) return [];
+    if (d.kind === 'inputbox') return ['取消', '确定'];
+    return d.buttons.length > 0 ? d.buttons : ['确定'];
+  }
+
+  private dialogPrimaryIndex(): number {
+    const d = this.dialogReq;
+    if (d === null) return 0;
+    if (d.kind === 'inputbox') return 1;
+    return 0;
+  }
+
+  private respondDialog(buttonIndex: number): void {
+    const d = this.dialogReq;
+    if (d === null) return;
+    const text = this.dialogInput;
+    this.dialogReq = null;
+    try {
+      const resp: DialogResponse = { 'id': d.id, 'button': buttonIndex, 'text': text };
+      const path = WprCore.dataDir() + '/ui_response.json';
+      const tmp = path + '.tmp';
+      const fd = fileIo.openSync(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      try {
+        fileIo.writeSync(fd.fd, JSON.stringify(resp));
+      } finally {
+        fileIo.closeSync(fd);
+      }
+      try {
+        if (fileIo.accessSync(path)) fileIo.unlinkSync(path);
+      } catch (err) {
+        // ignore
+      }
+      fileIo.renameSync(tmp, path);
+    } catch (err) {
+      // managed side falls back after timeout
+    }
+    try {
+      const rp = WprCore.dataDir() + '/ui_request.json';
+      if (fileIo.accessSync(rp)) fileIo.unlinkSync(rp);
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  // ---------------------------------------------------------------- E4: in-game overlay
+
+  private toggleGameMenu(): void {
+    const next = !this.gameMenuVisible;
+    this.gameMenuVisible = next;
+    if (next) {
+      this.refreshVolume();
+    }
+  }
+
+  private refreshVolume(): void {
+    try {
+      audio.getAudioManager().getVolumeManager().getAppVolumePercentage().then((v: number) => {
+        // App-level volume (0-100) owned by this process; does not touch system streams.
+        this.volumePct = Math.max(0, Math.min(100, Math.round(v)));
+      }).catch(() => {});
+    } catch (err) {
+      // volume control unavailable on this device
+    }
+  }
+
+  private adjustVolume(delta: number): void {
+    let v = this.volumePct + delta;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    this.volumePct = v;
+    try {
+      audio.getAudioManager().getVolumeManager().setAppVolumePercentage(v).then(() => {}).catch(() => {});
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  private toggleFps(): void {
+    this.fpsEnabled = !this.fpsEnabled;
+    if (this.fpsEnabled) {
+      const v = WprCore.readFps();
+      this.fpsText = v >= 0 ? v.toFixed(1) + ' FPS' : 'FPS 统计中…';
+      this.startFpsTimer();
+    } else {
+      this.stopFpsTimer();
+      this.fpsText = '';
+    }
+  }
+
+  private startFpsTimer(): void {
+    this.stopFpsTimer();
+    this.fpsTimer = setInterval(() => {
+      const v = WprCore.readFps();
+      this.fpsText = v >= 0 ? v.toFixed(1) + ' FPS' : 'FPS 统计中…';
+    }, 500);
+  }
+
+  private stopFpsTimer(): void {
+    if (this.fpsTimer >= 0) {
+      clearInterval(this.fpsTimer);
+      this.fpsTimer = -1;
+    }
+  }
+
+  // ---------------------------------------------------------------- D3/A3: safe area & window
+
+  private updateSafeArea(): void {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      window.getLastWindow(ctx).then((win: window.Window) => {
+        try {
+          const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+          const top = area.topRect.height;
+          this.topInset = top > 0 ? Math.round(this.getUIContext().px2vp(top)) : 0;
+        } catch (err) {
+          // keep previous inset
+        }
+      }).catch(() => {});
+    } catch (err) {
+      // ignore
+    }
+  }
+
+  private watchWindow(win: window.Window): void {
+    this.unwatchWindow();
+    this.mainWindow = win;
+    try {
+      win.on('windowSizeChange', (size: window.Size) => {
+        // A3: split-screen / free window / foldable resize. The XComponent + SDL surface
+        // follow the new size; FNA3D rebuilds its faux backbuffer on surface change.
+        this.updateSafeArea();
+      });
+    } catch (err) {
+      // window events unavailable
+    }
+  }
+
+  private unwatchWindow(): void {
+    const w = this.mainWindow;
+    this.mainWindow = null;
+    if (w !== null) {
+      try {
+        w.off('windowSizeChange');
+      } catch (err) {
+        // ignore
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- E3: list management
+
+  private visibleApps(): InstalledApp[] {
+    const q = this.searchText.trim().toLowerCase();
+    const list = this.apps.filter((a: InstalledApp) => {
+      if (q.length === 0) return true;
+      return a.title.toLowerCase().indexOf(q) >= 0 || a.publisher.toLowerCase().indexOf(q) >= 0 ||
+        a.author.toLowerCase().indexOf(q) >= 0 || a.productId.toLowerCase().indexOf(q) >= 0;
+    });
+    const out = list.slice();
+    if (this.sortRecent) {
+      const ts = (a: InstalledApp): number => {
+        const s = (a.lastLaunchTime !== undefined && a.lastLaunchTime.length > 0) ? a.lastLaunchTime : a.installedTime;
+        const ms = Date.parse(s);
+        return isNaN(ms) ? 0 : ms;
+      };
+      out.sort((a: InstalledApp, b: InstalledApp) => ts(b) - ts(a));
+    } else {
+      out.sort((a: InstalledApp, b: InstalledApp) => a.title.localeCompare(b.title));
+    }
+    return out;
+  }
+
+  private appStateText(app: InstalledApp): string {
+    if (this.activeProductId === app.productId &&
+      (this.sessionPhase === 'starting' || this.sessionPhase === 'running' || this.sessionPhase === 'stopping')) {
+      return '运行中';
+    }
+    return '已就绪';
+  }
+
+  private cardSizeText(app: InstalledApp): string {
+    const cached = this.sizeMap.get(app.productId);
+    if (cached !== undefined) return cached;
+    setTimeout(() => {
+      try {
+        const m = new Map<string, string>();
+        this.sizeMap.forEach((v: string, k: string) => m.set(k, v));
+        m.set(app.productId, WprCore.formatBytes(WprCore.dirSize(app.installDir)));
+        this.sizeMap = m;
+      } catch (err) {
+        // ignore
+      }
+    }, 0);
+    return '计算中…';
+  }
+
+  private withLastLaunch(app: InstalledApp, time: string): InstalledApp {
+    return {
+      productId: app.productId,
+      title: app.title,
+      version: app.version,
+      author: app.author,
+      publisher: app.publisher,
+      description: app.description,
+      runtimeType: app.runtimeType,
+      iconPath: app.iconPath,
+      entryPointAssembly: app.entryPointAssembly,
+      entryPointType: app.entryPointType,
+      installDir: app.installDir,
+      installedTime: app.installedTime,
+      patchedVersion: app.patchedVersion,
+      wmaCount: app.wmaCount,
+      assemblyParts: app.assemblyParts,
+      lastLaunchTime: time
+    };
+  }
+
+  private formatTime(iso: string): string {
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      const pad = (n: number): string => (n < 10 ? '0' + n : '' + n);
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    } catch (err) {
+      return iso;
+    }
+  }
+
+  // ---------------------------------------------------------------- C8: achievements center
+
+  private openAchievements(): void {
+    this.achGroups = WprCore.loadAchievements(this.apps);
+    this.achClearArmed = false;
+    this.showAchievements = true;
+  }
+
+  private clearAllAchievements(): void {
+    if (!this.achClearArmed) {
+      this.achClearArmed = true;
+      return;
+    }
+    WprCore.clearAllAchievements();
+    this.achGroups = WprCore.loadAchievements(this.apps);
+    this.achClearArmed = false;
+    this.message = '已清除全部成就数据';
   }
 
   private pumpAchievementToast(): void {
@@ -710,6 +1041,15 @@ struct Index {
   onBackPress(): boolean {
     if (this.exitConfirmVisible) {
       this.exitConfirmVisible = false;
+      return true;
+    }
+    if (this.gameMenuVisible) {
+      this.gameMenuVisible = false;
+      return true;
+    }
+    if (this.dialogReq !== null) {
+      // Treat Back as the primary action so a game waiting on Guide never deadlocks.
+      this.respondDialog(0);
       return true;
     }
     if (this.sessionPhase !== 'idle' || this.sdlActive) {
@@ -776,6 +1116,12 @@ struct Index {
     this.achToast = null;
     this.achQueue = [];
     this.exitConfirmVisible = false;
+    this.gameMenuVisible = false;
+    this.dialogReq = null;
+    this.dialogShownId = '';
+    this.stopFpsTimer();
+    this.fpsEnabled = false;
+    this.fpsText = '';
     this.sdlActive = false;
     this.sdlPausedByLifecycle = false;
     removeRootNode(this.sdlWindowId);
@@ -794,6 +1140,7 @@ struct Index {
       window.getLastWindow(ctx).then((win: window.Window) => {
         const wid = win.getWindowProperties().id;
         this.sdlWindowId = wid;
+        this.watchWindow(win);
         const model = new XComponentModel(wid.toString(), XComponentType.SURFACE, 'SDL2');
         const nodeParams = new NodeParams(0, 0, '100%', '100%', NodeType.XComponent, model);
         this.rootNodeController = addRootNode(wid, this.getUIContext() as UIContext, nodeParams);
@@ -888,6 +1235,14 @@ struct Index {
       this.showLaunchInfo = null;
       this.sessionPhase = 'starting';
       this.activeProductId = app.productId;
+      const launched: InstalledApp = this.withLastLaunch(app, new Date().toISOString());
+      const nextApps: InstalledApp[] = this.apps.map((a: InstalledApp) => a.productId === app.productId ? launched : a);
+      this.apps = nextApps;
+      try {
+        WprCore.saveApps(nextApps);
+      } catch (err) {
+        // ignore: last-run timestamp is best-effort
+      }
       this.resetLaunchState();
       this.message = '正在启动 ' + app.title + ' ...';
       if (!this.startSdlSession('wpr_sdl_main')) {
@@ -940,6 +1295,25 @@ struct Index {
           .fontSize(11)
           .fontColor('#6B80A3')
           .margin({ top: 4 })
+        Row() {
+          Text(this.appStateText(app))
+            .fontSize(11)
+            .fontColor(this.appStateText(app) === '运行中' ? '#7CE0A8' : '#8FA3C4')
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(6)
+            .backgroundColor('#22304A')
+          Text(this.cardSizeText(app))
+            .fontSize(11)
+            .fontColor('#6B80A3')
+            .margin({ left: 8 })
+          if (app.lastLaunchTime !== undefined && app.lastLaunchTime.length > 0) {
+            Text('上次运行 ' + this.formatTime(app.lastLaunchTime))
+              .fontSize(11)
+              .fontColor('#6B80A3')
+              .margin({ left: 8 })
+          }
+        }
+        .margin({ top: 6 })
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -977,7 +1351,7 @@ struct Index {
               .fontSize(22)
               .fontWeight(FontWeight.Bold)
               .fontColor('#F2F6FC')
-            Text('HarmonyOS API 26 · 原生 ArkTS + NAPI 壳')
+            Text('在鸿蒙设备上运行 Windows Phone 7/8 XNA 游戏')
               .fontSize(12)
               .fontColor('#8FA3C4')
               .margin({ top: 4 })
@@ -985,6 +1359,12 @@ struct Index {
           .alignItems(HorizontalAlign.Start)
 
           Blank()
+          Button('成就')
+            .fontSize(13)
+            .height(36)
+            .backgroundColor('#25324B')
+            .margin({ right: 8 })
+            .onClick(() => { this.openAchievements(); })
           Button('存储')
             .fontSize(13)
             .height(36)
@@ -1009,7 +1389,7 @@ struct Index {
             .onClick(() => this.importXap())
         }
         .width('100%')
-        .padding({ left: 20, right: 20, top: 20, bottom: 12 })
+        .padding({ left: 20, right: 20, top: 20 + this.topInset, bottom: 12 })
 
         if (this.message.length > 0) {
           Row() {
@@ -1158,6 +1538,28 @@ struct Index {
           .margin({ bottom: 12 })
         }
 
+        // E3: search & sort
+        if (this.apps.length > 0) {
+          Row() {
+            TextInput({ placeholder: '搜索名称 / 发行商 / ProductID', text: this.searchText })
+              .height(36)
+              .fontSize(13)
+              .backgroundColor('#1B2437')
+              .fontColor('#E8EEF9')
+              .placeholderColor('#6B80A3')
+              .layoutWeight(1)
+              .onChange((v: string) => { this.searchText = v; })
+            Button(this.sortRecent ? '按最近运行' : '按名称')
+              .fontSize(12)
+              .height(36)
+              .backgroundColor('#25324B')
+              .margin({ left: 10 })
+              .onClick(() => { this.sortRecent = !this.sortRecent; })
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, bottom: 10 })
+        }
+
         Scroll() {
           Column() {
             if (this.apps.length === 0) {
@@ -1173,10 +1575,18 @@ struct Index {
               }
               .width('100%')
               .padding({ top: 80 })
+            } else if (this.visibleApps().length === 0) {
+              Column() {
+                Text('没有匹配「' + this.searchText + '」的游戏')
+                  .fontSize(15)
+                  .fontColor('#8FA3C4')
+              }
+              .width('100%')
+              .padding({ top: 60 })
             } else {
-              ForEach(this.apps, (app: InstalledApp) => {
+              ForEach(this.visibleApps(), (app: InstalledApp) => {
                 this.AppCard(app)
-              }, (app: InstalledApp) => app.productId)
+              }, (app: InstalledApp) => app.productId + '_' + app.title)
             }
           }
           .width('100%')
@@ -1452,7 +1862,7 @@ struct Index {
           .backgroundColor('#D9162136')
         }
         .width('100%')
-        .padding({ top: 48 })
+        .padding({ top: 48 + this.topInset })
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.Transparent)
       }
@@ -1492,7 +1902,7 @@ struct Index {
           .shadow({ radius: 14, color: '#66000000' })
         }
         .width('100%')
-        .position({ y: 24 })
+        .position({ y: 24 + this.topInset })
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.None)
       }
@@ -1697,10 +2107,11 @@ struct Index {
         .zIndex(40)
       }
 
-      // A1: in-game summonable exit handle (top-left, small & translucent; hidden while prompt is up)
-      if (this.sdlActive && this.sessionPhase === 'running' && !this.exitConfirmVisible) {
+      // A1/E4: in-game handle (top-left, translucent). Opens the in-game overlay menu
+      // (continue / volume / FPS toggle / exit) without blocking game touches elsewhere.
+      if (this.sdlActive && this.sessionPhase === 'running' && !this.exitConfirmVisible && this.dialogReq === null) {
         Row() {
-          Text('退出')
+          Text(this.gameMenuVisible ? '收起' : '菜单')
             .fontSize(13)
             .fontColor('#FFFFFF')
             .fontWeight(FontWeight.Medium)
@@ -1711,14 +2122,266 @@ struct Index {
         .borderRadius(16)
         .backgroundColor('#990F1829')
         .border({ width: 1, color: '#44FFFFFF' })
-        .opacity(0.65)
-        .position({ x: 12, y: 8 })
-        .zIndex(20)
+        .opacity(0.7)
+        .position({ x: 12, y: 8 + this.topInset })
+        .zIndex(22)
+        .accessibilityText('游戏菜单')
         .onClick(() => {
           if (this.sessionPhase === 'running') {
-            this.exitConfirmVisible = true;
+            this.toggleGameMenu();
           }
         })
+      }
+
+      // E4: in-game overlay menu (pause/volume/FPS/exit)
+      if (this.sdlActive && this.sessionPhase === 'running' && this.gameMenuVisible && this.dialogReq === null) {
+        Column() {
+          Text('游戏菜单')
+            .fontSize(13)
+            .fontColor('#9DB0D0')
+            .margin({ bottom: 8 })
+            .width('100%')
+          Button('继续游戏')
+            .width('100%')
+            .height(38)
+            .fontSize(14)
+            .backgroundColor('#2F6FED')
+            .onClick(() => { this.gameMenuVisible = false; })
+          Row() {
+            Text('音量')
+              .fontSize(13)
+              .fontColor('#C7D5EC')
+              .layoutWeight(1)
+            Button('－')
+              .width(38)
+              .height(34)
+              .fontSize(15)
+              .backgroundColor('#334155')
+              .onClick(() => this.adjustVolume(-10))
+            Text(this.volumePct + '%')
+              .fontSize(13)
+              .fontColor('#E8EEF9')
+              .width(52)
+              .textAlign(TextAlign.Center)
+            Button('＋')
+              .width(38)
+              .height(34)
+              .fontSize(15)
+              .backgroundColor('#334155')
+              .onClick(() => this.adjustVolume(10))
+          }
+          .width('100%')
+          .margin({ top: 10 })
+          Button(this.fpsEnabled ? '关闭 FPS 显示' : '显示 FPS')
+            .width('100%')
+            .height(38)
+            .fontSize(14)
+            .backgroundColor('#25324B')
+            .margin({ top: 10 })
+            .onClick(() => this.toggleFps())
+          Button('退出游戏')
+            .width('100%')
+            .height(38)
+            .fontSize(14)
+            .backgroundColor('#B83A4B')
+            .margin({ top: 10 })
+            .onClick(() => {
+              this.gameMenuVisible = false;
+              this.exitConfirmVisible = true;
+            })
+        }
+        .width(240)
+        .padding(14)
+        .borderRadius(14)
+        .backgroundColor('#E60F1829')
+        .border({ width: 1, color: '#33FFFFFF' })
+        .position({ x: 12, y: 48 + this.topInset })
+        .zIndex(24)
+      }
+
+      // E4: FPS chip (top-right, pass-through touch)
+      if (this.sdlActive && this.sessionPhase === 'running' && this.fpsEnabled) {
+        Column() {
+          Text(this.fpsText)
+            .fontSize(13)
+            .fontColor('#FFD98A')
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .borderRadius(8)
+            .backgroundColor('#B30F1829')
+        }
+        .width('100%')
+        .padding({ right: 16, top: 8 + this.topInset })
+        .alignItems(HorizontalAlign.End)
+        .hitTestBehavior(HitTestMode.None)
+        .zIndex(21)
+      }
+
+      // C7: game-requested dialog (Guide.BeginShowMessageBox / BeginShowKeyboardInput / MessageBox.Show)
+      if (this.dialogReq) {
+        Column() {
+          Column() {
+            Text(this.dialogReq!.title.length > 0 ? this.dialogReq!.title : (this.dialogReq!.kind === 'inputbox' ? '输入' : '提示'))
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F2F6FC')
+            if (this.dialogReq!.text.length > 0) {
+              Text(this.dialogReq!.text)
+                .fontSize(14)
+                .fontColor('#C7D5EC')
+                .lineHeight(22)
+                .margin({ top: 12 })
+                .width('100%')
+            }
+            if (this.dialogReq!.kind === 'inputbox') {
+              TextInput({ text: this.dialogInput })
+                .height(42)
+                .fontSize(15)
+                .backgroundColor('#111827')
+                .fontColor('#F2F6FC')
+                .margin({ top: 14 })
+                .onChange((v: string) => { this.dialogInput = v; })
+            }
+            Row({ space: 10 }) {
+              ForEach(this.dialogButtons(), (label: string, idx: number) => {
+                Button(label)
+                  .layoutWeight(1)
+                  .height(40)
+                  .fontSize(14)
+                  .backgroundColor(idx === this.dialogPrimaryIndex() ? '#2F6FED' : '#334155')
+                  .onClick(() => this.respondDialog(idx))
+              }, (label: string, idx: number) => label + '_' + idx)
+            }
+            .width('100%')
+            .margin({ top: 18 })
+          }
+          .width('80%')
+          .constraintSize({ maxWidth: 480 })
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .zIndex(35)
+      }
+
+      // C8: achievements centre (per-game list with unlock state, G score, unlock time)
+      if (this.showAchievements) {
+        Column() {
+          Column() {
+            Row() {
+              Text('成就')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#F2F6FC')
+              Blank()
+              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => { this.showAchievements = false; })
+            }
+            .width('100%')
+            if (this.achGroups.length === 0) {
+              Text('暂无成就数据。游戏解锁成就后会显示在这里。')
+                .fontSize(13)
+                .fontColor('#8FA3C4')
+                .margin({ top: 18 })
+                .width('100%')
+            } else {
+              Scroll() {
+                Column() {
+                  ForEach(this.achGroups, (g: AchievementGroup) => {
+                    Row() {
+                      Text(g.title)
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor('#F2F6FC')
+                        .layoutWeight(1)
+                      Text(`已解锁 ${g.earned}/${g.total} · ${g.earnedScore}/${g.totalScore} G`)
+                        .fontSize(12)
+                        .fontColor('#FFD98A')
+                    }
+                    .width('100%')
+                    .margin({ top: 14, bottom: 6 })
+                    ForEach(g.items, (it: AchievementItem) => {
+                      Column() {
+                        Row() {
+                          Text(it.isEarned ? '🏆' : '○')
+                            .fontSize(14)
+                            .margin({ right: 8 })
+                          Text(it.name)
+                            .fontSize(13)
+                            .fontColor(it.isEarned ? '#F2F6FC' : '#8FA3C4')
+                            .layoutWeight(1)
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          Text(it.gamerScore + ' G')
+                            .fontSize(12)
+                            .fontColor(it.isEarned ? '#FFD98A' : '#6B80A3')
+                        }
+                        .width('100%')
+                        if (it.description.length > 0) {
+                          Text(it.description)
+                            .fontSize(11)
+                            .fontColor('#8FA3C4')
+                            .margin({ top: 2, left: 22 })
+                            .width('100%')
+                        }
+                        if (it.isEarned && it.earnedTime.length > 0) {
+                          Text('解锁于 ' + this.formatTime(it.earnedTime))
+                            .fontSize(11)
+                            .fontColor('#6B80A3')
+                            .margin({ top: 2, left: 22 })
+                        }
+                      }
+                      .width('100%')
+                      .alignItems(HorizontalAlign.Start)
+                      .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                      .borderRadius(8)
+                      .backgroundColor('#162033')
+                      .margin({ bottom: 6 })
+                    }, (it: AchievementItem) => g.productId + '_' + it.key + '_' + it.isEarned)
+                  }, (g: AchievementGroup) => g.productId + '_' + g.earned + '_' + g.total)
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .height(280)
+              .margin({ top: 8 })
+            }
+            Row() {
+              Button(this.achClearArmed ? '再点一次确认清除' : '清除成就数据')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .backgroundColor(this.achClearArmed ? '#B83A4B' : '#25324B')
+                .enabled(this.achGroups.length > 0)
+                .onClick(() => this.clearAllAchievements())
+              Button('关闭')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .backgroundColor('#2F6FED')
+                .margin({ left: 10 })
+                .onClick(() => { this.showAchievements = false; })
+            }
+            .width('100%')
+            .margin({ top: 16 })
+          }
+          .width('84%')
+          .constraintSize({ maxWidth: 560 })
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .zIndex(40)
       }
 
       // A1: exit confirmation modal ('继续游戏' / '退出')
