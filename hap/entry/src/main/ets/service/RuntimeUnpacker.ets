@@ -7,7 +7,7 @@ const DOMAIN: number = 0x5B2B;
 const TAG: string = 'WprUnpack';
 
 // Bump RUNTIME_PAYLOAD_VERSION whenever the bundled payload changes.
-export const RUNTIME_PAYLOAD_VERSION: string = '2026-12-23-m5b';
+export const RUNTIME_PAYLOAD_VERSION: string = '2026-12-24-a1b';
 
 // AppStorage keys (observed by pages/Index.ets via @StorageLink):
 //   rtUnpackState : 'checking' | 'running' | 'ready' | 'error'

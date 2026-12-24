@@ -82,6 +82,10 @@ namespace WPR.Launcher
                 }
 
                 string productId = Path.GetFileName(installDir);
+                WPR.WindowsCompability.Application.Current.ProductId = productId;
+                try { Environment.SetEnvironmentVariable("WPR_PRODUCT_ID", productId); } catch { }
+                string quitFlag = Path.Combine(dataRoot, "quit_requested");
+                try { if (File.Exists(quitFlag)) File.Delete(quitFlag); } catch { }
                 Configuration.Current = new Configuration(dataRoot);
                 Configuration.Current.DataStorePath = dataRoot;
                 Directory.CreateDirectory(Configuration.Current.DataPath("Database"));
@@ -142,7 +146,20 @@ namespace WPR.Launcher
 
                 Console.WriteLine("[WPR.Launcher] ApplicationLaunch.Start asm=" + asmFile + " type=" + entryType);
                 WriteStatus(dataRoot, "RUNNING");
-                ApplicationLaunch.Start(app).GetAwaiter().GetResult();
+                try
+                {
+                    ApplicationLaunch.Start(app).GetAwaiter().GetResult();
+                }
+                catch (Exception runEx)
+                {
+                    // Borrowed from Bubbleshum/WPR exit-tolerance: a title that trips over its own
+                    // teardown after the user asked to exit should not land on an error screen.
+                    bool userQuit = false;
+                    try { userQuit = File.Exists(quitFlag); } catch { }
+                    if (!userQuit) throw;
+                    Console.WriteLine("[WPR.Launcher] user-requested exit: ignored teardown exception: " + OneLine(runEx.ToString(), 300));
+                    try { if (File.Exists(quitFlag)) File.Delete(quitFlag); } catch { }
+                }
                 Console.WriteLine("[WPR.Launcher] game exited normally");
                 WriteStatus(dataRoot, "EXITED");
                 return 0;

@@ -455,12 +455,29 @@ static const char *ClassifyManagedException(MonoObject *exc, const std::string &
 
 // Called by Mono for exceptions that escape every managed handler (including
 // background threads). Mono then terminates the process (SIGABRT via assert).
+static std::atomic<int> gSessionTearingDown{0};
+extern "C" void mono_thread_exit(void);
 static void MonoUnhandledExceptionHook(MonoObject *exc, void *user_data) {
   (void)user_data;
   std::string text = MonoExceptionToString(exc);
+  std::string st = ReadTextFile(std::string(gCrashDataRoot) + "/runtime_status.txt");
+  bool teardown = gSessionTearingDown.load() != 0 || st.find("EXITED") == 0;
+  if (!teardown) {
+    char qpath[512];
+    snprintf(qpath, sizeof(qpath), "%s/quit_requested", gCrashDataRoot);
+    if (access(qpath, F_OK) == 0) teardown = true;
+  }
+  if (teardown) {
+    /* WP7-style background threads often have no catch for ObjectDisposedException
+     * once Game/GraphicsDevice is disposed on exit. During session teardown an
+     * escaping exception on a worker thread must terminate ONLY that thread, never
+     * abort the host process via Mono's g_assert_not_reached after this hook. */
+    OH_LOG_WARN(LOG_APP, "WprGame: ending background thread on teardown exception: %{public}s", FirstLine(text, 200).c_str());
+    mono_thread_exit();
+    return;
+  }
   OH_LOG_ERROR(LOG_APP, "WprGame: unhandled managed exception: %{public}s", FirstLine(text, 400).c_str());
   std::string body = "managed unhandled exception:\n" + text + "\nlast_status: ";
-  std::string st = ReadTextFile(std::string(gCrashDataRoot) + "/runtime_status.txt");
   body += FirstLine(st, 200);
   body += "\n";
   AppendCrashLog("managed unhandled exception", body);
@@ -748,11 +765,58 @@ static MonoDomain *EnsureWprMonoRoot(const std::string &runtimeDir) {
   return root;
 }
 
+static void ShutdownSdlAudioForDomainUnload() {
+  // WP7/XNA titles typically leave SDL/FAudio audio devices open when Game.Exit()
+  // returns (WP7 terminates the process right after). The SDL audio thread
+  // (SDL_RunAudio -> OHOSAUDIO_NATIVE_GetAudioBuf) then sits in native SDL_CondWait
+  // on a full ring buffer with isShutDown==false. Even though it previously called
+  // the managed C# audio callback (attaching it to the session AppDomain), Mono's
+  // abort signal only interrupts condwait briefly and GetAudioBuf loops straight
+  // back into SDL_CondWait because nobody set isShutDown. That stalls
+  // mono_domain_try_unload inside mono_threads_abort_appdomain_threads forever.
+  // Closing SDL's audio subsystem first (on the SDL game thread) runs PrepareClose
+  // (sets isShutDown=TRUE + broadcasts `empty`) and joins the audio thread before
+  // Mono unloads the AppDomain. SDL_QuitSubSystem is looked up dynamically to keep
+  // libwprhost.so free of a direct libSDL2 NEEDED dependency.
+  static void *sdlLib = dlopen("libSDL2.so", RTLD_NOW);
+  if (!sdlLib) return;
+  typedef unsigned int (*WasInitFn)(unsigned int);
+  typedef void (*QuitSubFn)(unsigned int);
+  static WasInitFn wasInit = reinterpret_cast<WasInitFn>(dlsym(sdlLib, "SDL_WasInit"));
+  static QuitSubFn quitSub = reinterpret_cast<QuitSubFn>(dlsym(sdlLib, "SDL_QuitSubSystem"));
+  const unsigned int SDL_INIT_AUDIO_FLAG = 0x00000010u;
+  if (wasInit && quitSub && (wasInit(SDL_INIT_AUDIO_FLAG) & SDL_INIT_AUDIO_FLAG) != 0) {
+    OH_LOG_INFO(LOG_APP, "WprGame: closing SDL audio subsystem before domain unload");
+    quitSub(SDL_INIT_AUDIO_FLAG);
+    OH_LOG_INFO(LOG_APP, "WprGame: SDL audio subsystem closed");
+  }
+}
+
+static void DrainFNA3DCommandsBeforeUnload() {
+  static void *fnaLib = dlopen("libFNA3D.so", RTLD_NOW);
+  if (!fnaLib) {
+    OH_LOG_WARN(LOG_APP, "WprGame: libFNA3D.so not loaded for command drain: %{public}s", dlerror());
+    return;
+  }
+  typedef void (*DrainFn)(void);
+  static DrainFn drainFn = reinterpret_cast<DrainFn>(dlsym(fnaLib, "FNA3D_OHOS_DrainCommands"));
+  if (drainFn) {
+    drainFn();
+    OH_LOG_INFO(LOG_APP, "WprGame: drained FNA3D queued commands before domain unload");
+  } else {
+    OH_LOG_WARN(LOG_APP, "WprGame: FNA3D_OHOS_DrainCommands symbol missing");
+  }
+}
+
 static void UnloadSessionDomain(MonoDomain *session, MonoDomain *root) {
+  gSessionTearingDown.store(1);
+  DrainFNA3DCommandsBeforeUnload();
   if (!session) return;
+  ShutdownSdlAudioForDomainUnload();
   if (root) mono_domain_set(root, 1);
   MonoObject *uexc = nullptr;
   mono_domain_try_unload(session, &uexc);
+  gSessionTearingDown.store(0);
   if (uexc) {
     OH_LOG_ERROR(LOG_APP, "WprGame: domain unload reported exception");
   }

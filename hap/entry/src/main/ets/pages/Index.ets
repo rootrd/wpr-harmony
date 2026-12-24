@@ -58,6 +58,7 @@ struct Index {
   @State private wmaCancelable: boolean = false;
   @State private launchMusicText: string = '';
   @State private sessionPhase: string = 'idle'; // idle | starting | running | stopping
+  @State private exitConfirmVisible: boolean = false;
   private activeProductId: string = '';
   private releaseInProgress: boolean = false;
   private stopDeadline: number = 0;
@@ -428,6 +429,7 @@ struct Index {
     this.notifLinesSeen = 0;
     this.achQueue = [];
     this.achToast = null;
+    this.exitConfirmVisible = false;
     if (this.achTimer >= 0) {
       clearTimeout(this.achTimer);
       this.achTimer = -1;
@@ -547,6 +549,27 @@ struct Index {
     }
   }
 
+  // A1: system Back shows a bounded exit confirmation while a session is active;
+  // never lets Back tear down the page / game process directly.
+  onBackPress(): boolean {
+    if (this.exitConfirmVisible) {
+      this.exitConfirmVisible = false;
+      return true;
+    }
+    if (this.sessionPhase !== 'idle' || this.sdlActive) {
+      if (this.sessionPhase === 'running') {
+        this.exitConfirmVisible = true;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private confirmExitToLibrary(): void {
+    this.exitConfirmVisible = false;
+    this.stopGameSession();
+  }
+
   // A4: unified exit protocol. Never touches SDL/Mono state on ArkUI beyond a
   // non-blocking SDL_QUIT; waits for game thread to finish + SDL_Quit, then joins
   // handles and releases tsfn/ref once, and finally unmounts XComponent.
@@ -554,6 +577,12 @@ struct Index {
     if (this.sessionPhase === 'idle' || this.sessionPhase === 'stopping') return;
     this.sessionPhase = 'stopping';
     this.stopDeadline = Date.now() + 15000;
+    this.exitConfirmVisible = false;
+    try {
+      this.writeTextFile(WprCore.dataDir() + '/quit_requested', String(Date.now()));
+    } catch (err) {
+      // best-effort marker for host exit tolerance
+    }
     try {
       requestSdlQuit();
     } catch (err) {
@@ -587,6 +616,7 @@ struct Index {
     }
     this.achToast = null;
     this.achQueue = [];
+    this.exitConfirmVisible = false;
     this.sdlActive = false;
     removeRootNode(this.sdlWindowId);
     this.rootNodeController = null;
@@ -1282,6 +1312,79 @@ struct Index {
         .position({ y: 24 })
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.None)
+      }
+
+      // A1: in-game summonable exit handle (top-left, small & translucent; hidden while prompt is up)
+      if (this.sdlActive && this.sessionPhase === 'running' && !this.exitConfirmVisible) {
+        Row() {
+          Text('退出')
+            .fontSize(13)
+            .fontColor('#FFFFFF')
+            .fontWeight(FontWeight.Medium)
+        }
+        .width(64)
+        .height(32)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(16)
+        .backgroundColor('#990F1829')
+        .border({ width: 1, color: '#44FFFFFF' })
+        .opacity(0.65)
+        .position({ x: 12, y: 8 })
+        .zIndex(20)
+        .onClick(() => {
+          if (this.sessionPhase === 'running') {
+            this.exitConfirmVisible = true;
+          }
+        })
+      }
+
+      // A1: exit confirmation modal ('继续游戏' / '退出')
+      if (this.sdlActive && this.exitConfirmVisible) {
+        Column() {
+          Column() {
+            Text('退出游戏')
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+            Text('退出后将返回游戏列表，已保存的进度与设置会保留。')
+              .fontSize(13)
+              .fontColor('#B8C4D8')
+              .textAlign(TextAlign.Center)
+              .margin({ top: 12, bottom: 24 })
+            Row({ space: 16 }) {
+              Button('继续游戏')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(16)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#3A6FF7')
+                .onClick(() => {
+                  this.exitConfirmVisible = false;
+                })
+              Button('退出')
+                .layoutWeight(1)
+                .height(42)
+                .fontSize(16)
+                .fontColor('#FFFFFF')
+                .backgroundColor('#D94848')
+                .onClick(() => {
+                  this.confirmExitToLibrary();
+                })
+            }
+            .width('100%')
+          }
+          .width('84%')
+          .constraintSize({ maxWidth: 420 })
+          .padding(24)
+          .borderRadius(16)
+          .backgroundColor('#F2162233')
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor('#A6000000')
+        .zIndex(30)
       }
     }
   }

@@ -95,12 +95,12 @@ docs/screenshots/        真机截图
 
 托管 DLL 从 `rawfile/wpr_runtime` 解包到沙箱，**修改后必须同时**：
 1. 将新 DLL 复制到 `hap/entry/src/main/resources/rawfile/wpr_runtime/`；
-2. 提升 `hap/entry/src/main/ets/entryability/EntryAbility.ets` 中的 `RUNTIME_PAYLOAD_VERSION`（否则设备端不会重新解包）。
+2. 提升 `hap/entry/src/main/ets/service/RuntimeUnpacker.ets` 中的 `RUNTIME_PAYLOAD_VERSION`（否则设备端不会重新解包）。
 
 ### 重新编译原生组件
 
 - 宿主 `libwprhost.so`：`bash native/build-host-ohos.sh`（用 OHOS clang++ 编译 `native/host/wpr_host.cpp` 为静态 libc++ 的共享库，随后在 `.dynstr` 内把 `NEEDED libmonosgen-2.0.so.1` 原位改为 `libmonosgen-2.0.so`）；可通过环境变量 `OHOS_NDK` / `SYSROOT` / `CXX_INCLUDE` / `MONO_PREFIX` / `HOST_SRC` / `OUT` 指定工具链与路径，脚本顶部注释有 Linux 构建机示例。仅导出 `wpr_launch` 与 `wpr_sdl_main`（`-fvisibility=hidden`）。
-- FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。
+- FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，FNA3D 源码应用 `patches/fna3d-ohos.patch` 后运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。FNA3D 补丁在 aspect-fit 全屏呈现之外还包含会话退出保护：`ForceToMainThread` 使用带超时的信号量等待并在设备销毁/退出时立即返回，`FNA3D_OHOS_DrainCommands()` 在卸载子 AppDomain 前由宿主调用以唤醒所有阻塞的跨线程命令调用而不触碰已销毁的 GL 上下文，避免 `mono_domain_try_unload` 因游戏后台加载线程卡在 `SDL_SemWait` 而死等。同时保留 `renderer`/`device`/各 dispose 锁不在退出时释放（并令 `AddDispose*` 在设备销毁后直接返回），避免 Mono `Finalizer` 线程在域卸载阶段运行迟到析构器时锁已释放互斥量导致 `mono_domain_finalize` 永久死锁；宿主退出期未处理异常钩子对后台收尾异常仅终止当前线程（`mono_thread_exit`）而不中止进程。
 - Mono：`native/build-mono-ohos.sh`（Mono 6.12 源码 + syroot；注意 OHOS musl 加载器要求库同时带 `DT_GNU_HASH` 与 `DT_HASH`，链接需 `-Wl,-z,max-page-size=4096`，SONAME 需为 `libmonosgen-2.0.so` 而不是 `.so.1`）。
 - FNA：在 `managed/fna-src-patched/` 的基础上应用 `patches/fna-ohos.patch`（或直接取上游 FNA 源码打补丁），`dotnet build FNA.Core.csproj -c Release`（netstandard2.0）。
 - SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建（`patch -p1 < sdl2-ohos.patch`）。补丁额外实现非阻塞 `nativeRequestQuit`/`nativeRunningThreads`/`nativeReleaseSession` 会话收尾协议、常驻宿主库句柄（避免每局 `dlclose` 使根域与回调失效）以及 surface/插件内存正确释放。
@@ -129,13 +129,13 @@ bash tests/unit/run.sh   # 生成夹具 → 编译 wpr_core.cpp/zip_reader.cpp�
 2. 点「导入 XAP」，选择已解密的 WP7/8 XAP（系统文件选择器）。
 3. 确认解析结果（名称/版本/入口/文件数/大小），等待安装完成（列表出现图标）。
 4. 点「启动」进入游戏（应用内 XComponent 全屏呈现；触控映射到游戏 480×800/800×480 逻辑窗口）。
-5. 返回应用列表可「卸载」游戏目录。
+5. 游戏运行中可点左上角半透明「退出」胶囊或按系统返回键，弹出「继续游戏 / 退出」确认框（不会直接杀进程或退出宿主）；确认退出后走正常会话收尾（子 AppDomain 卸载、SDL 资源释放）回到列表，返回列表也可再点「卸载」游戏目录。
 
 ## 权限与隐私
 
 - **不申请任何系统权限**：`module.json5` 的 `requestPermissions` 为空。导入 XAP 使用系统文件选择器（`DocumentViewPicker`），文件访问由系统按次授权，无需媒体/存储权限；振动等能力将来接入时才会按需补充 `ohos.permission.VIBRATE`。
 - **不联网**：未声明 `INTERNET` 等网络权限，应用与所运行的游戏不联网；无遥测、统计、崩溃上报或广告 SDK。
-- **数据只在沙箱内**：游戏安装目录位于应用沙箱 `files/wpr/apps/<productId>`，存档写入沙箱内 `IsolatedStorage`，成就/通知/日志位于 `files/wpr`；卸载游戏或卸载应用时删除对应数据。
+- **数据只在沙箱内**：游戏安装目录位于应用沙箱 `files/wpr/apps/<productId>`，游戏文件存档与 `IsolatedStorageSettings` 按游戏 ProductId 隔离写入 `files/wpr/IsolatedStore/<ProductId>/AppFiles/`（首次访问自动从早期版本的公共 `IsolatedStorage` 目录做非覆盖式迁移；设置项每次修改即原子写穿落盘，不依赖析构时机），成就/通知/日志位于 `files/wpr`；卸载应用时删除对应沙箱数据。
 - **诊断日志仅本地保存**（`game.log`、`runtime_status.txt` 等），不会自动上传；只有用户主动导出时才离开设备（路线图 E5）。
 - 游戏崩溃或未处理异常会写入沙箱 `wpr/crash.log`（含信号、故障地址、模块偏移 backtrace、设备与应用版本）；下次回到首页提示上次异常，可查看或经系统文件选择器导出，不会自动上传。
 
