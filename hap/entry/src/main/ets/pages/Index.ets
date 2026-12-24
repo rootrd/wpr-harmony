@@ -99,9 +99,9 @@ struct Index {
   @State private showLaunchInfo: LaunchResult | null = null;
   @State private busy: boolean = false;
   @State private message: string = '';
-  @State private sdlActive: boolean = false;
+  @State @Watch('onListStateChange') private sdlActive: boolean = false;
   @State private rootNodeController: ViewNodeController | null = null;
-  @State private iconMap: Map<string, image.PixelMap> = new Map();
+  @State @Watch('onListStateChange') private iconMap: Map<string, image.PixelMap> = new Map();
   @State private installing: boolean = false;
   @State private installCur: number = 0;
   @State private installTotal: number = 0;
@@ -125,7 +125,7 @@ struct Index {
   @State private wmaBanner: string = '';
   @State private wmaCancelable: boolean = false;
   @State private launchMusicText: string = '';
-  @State private sessionPhase: string = 'idle'; // idle | starting | running | stopping
+  @State @Watch('onListStateChange') private sessionPhase: string = 'idle'; // idle | starting | running | stopping
   @State private exitConfirmVisible: boolean = false;
   @State private pageVisible: boolean = true;
   @State private topInset: number = 0;
@@ -140,7 +140,7 @@ struct Index {
   @State private showAchievements: boolean = false;
   @State private achGroups: AchievementGroup[] = [];
   @State private achClearArmed: boolean = false;
-  @State private sizeMap: Map<string, string> = new Map();
+  @State @Watch('onListStateChange') private sizeMap: Map<string, string> = new Map();
   private appSource: AppListSource = new AppListSource();
   @State private listCount: number = 0;
   @State private themeMode: string = 'system'; // E2: system | light | dark
@@ -247,6 +247,7 @@ struct Index {
   }
 
   private onRtUnpackChange(): void {
+    this.syncAppSource();
     if (this.rtUnpackState === 'ready') {
       this.refreshRuntime();
       this.scheduleIdlePreconvert(1500);
@@ -996,6 +997,13 @@ struct Index {
   }
 
   // ---------------------------------------------------------------- E3: list management
+
+  // G5: LazyForEach items read session/icon/size state from the component; reload the
+  // data source whenever one of those states changes so an item rebuilt mid-transition
+  // (e.g. while sessionPhase is 'stopping') can never keep a stale disabled button.
+  private onListStateChange(): void {
+    this.syncAppSource();
+  }
 
   private syncAppSource(): void {
     const list = this.visibleApps();

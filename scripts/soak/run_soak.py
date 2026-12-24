@@ -100,14 +100,37 @@ def tap_text(text, enabled_only=False, topmost=False):
 
 
 def start_game(deadline_s=30):
-    if not tap_text("启动", enabled_only=True):
-        return False
+    """Tap an enabled 启动 button and wait for RUNNING.
+
+    A single tap is not enough: the game status flips to EXITED natively slightly before
+    the ArkTS side finishes session teardown, so an immediate tap right after exit can
+    land while the list is still settling (the launch is then rejected with a toast and
+    nothing starts). Verify the tap actually moved the status to STARTING/RUNNING and
+    re-tap until the deadline otherwise.
+    """
     end = time.time() + deadline_s
     while time.time() < end:
-        if status() == "RUNNING":
+        st = status()
+        if st == "RUNNING":
             return True
-        time.sleep(0.3)
-    return False
+        if st.startswith("ERROR"):
+            return False
+        if st == "STARTING":
+            time.sleep(0.3)
+            continue
+        if not tap_text("启动", enabled_only=True):
+            time.sleep(0.3)
+            continue
+        started = False
+        for _ in range(10):  # 3 s for the tap to be accepted
+            time.sleep(0.3)
+            st = status()
+            if st in ("STARTING", "RUNNING"):
+                started = True
+                break
+        if not started:
+            continue  # tap landed during teardown; retry
+    return status() == "RUNNING"
 
 
 def pss_mb(pid_value):

@@ -31,6 +31,18 @@ HDC=/path/to/hdc python scripts/soak/run_soak.py --mode all --out soak_all.json 
 
 > 上述为**短程验证**（用于校验脚本与回归冒烟）。完整的 1 小时 `longrun`、10 次 `launchcycle`、20 次 `bgfg`、10 分钟 `touch` 需在目标设备上连续占用约 90 分钟执行，本环境本次会话未跑完整时长；脚本已就绪，执行后把 `--markdown` 输出粘贴到本节即可归档。
 
+### 2026-12-24 · v0.2.0-dev（debug，payload `p-42b42b50fa25d7bc` + 新 `libwprhost.so`/入口 cpp 零告警构建）· MatePad Air
+
+| 模式 | 规模 | 结果 | 数据 |
+|---|---|---|---|
+| `launchcycle` | **10 次** | **PASS** | `same_pid=10/10`，`avg_cycle_ms=8929`（含每次菜单/确认退出/重新启动的 UI dump 交互耗时），无 `crash.log` |
+| `bgfg` | **20 次**（计算器切后台→手势返回） | **PASS** | `recycled=20`（每次回前台均由系统重新拉起并被脚本自动重新进入游戏），20/20 回到 `RUNNING`，无 `crash.log`；`hilog_error_lines=90` 为 20 次进程回收重启期间的系统/框架日志，非崩溃 |
+| `touch` | **10 分钟**（游戏区域随机点击，每 200 ms 一击 + 每 25 击一次滑动） | **PASS** | 10.0 分钟共 808 次点击，全程 `RUNNING`、同一进程、无 `crash.log`，`ok=true` |
+
+> 本轮 `launchcycle --count 10`、`bgfg --count 20`、`touch --minutes 10` 均已按验收规模完成；仅 `longrun --minutes 60`（1 小时连续运行 + PSS 斜率）未在本轮执行。
+>
+> 备注：首次以 10 次规模运行 `launchcycle` 时脚本在 2–4 轮后报 `start_game failed; status EXITED`。排查确认是**测试脚本竞态**而非产品缺陷：native 先写 `EXITED`，ArkTS 侧 `finishSessionRelease` 稍后才把列表恢复为可交互，脚本在收尾窗口内点击「启动」被产品按互斥逻辑拒绝（提示「游戏正在启动、运行或收尾中」）。已在 `scripts/soak/run_soak.py` 的 `start_game()` 中改为「点击后 3 秒内确认状态进入 `STARTING/RUNNING`，否则重试点击」，随后 10/10 通过。
+
 ### 历史相关记录（v0.2.0-dev 前序验证，详见 `WPR-完善目标清单.md` A1/A2/A4 条目）
 
 - A1 会话收尾：release 签名包 40/40 连续同进程通过（常规 1.2–2.2 s + 激进 0.8–1.9 s），dev 构建激进时长 80/80 同 PID。

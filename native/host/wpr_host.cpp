@@ -350,7 +350,10 @@ static void InstallCrashHandlers(const std::string &dataRoot) {
         gPrevSigs[idx] = cur;
         gPrevSigsValid[idx] = true;
       }
-    } else if (cur.sa_handler != reinterpret_cast<decltype(cur.sa_handler)>(CrashSignalHandler)) {
+    } else {
+      // Plain (non-SA_SIGINFO) previous handler such as SIG_DFL / SIG_IGN or a
+      // legacy handler: record it for chaining. Our own handler is always
+      // installed with SA_SIGINFO, so a plain handler is never ourselves.
       gPrevSigs[idx] = cur;
       gPrevSigsValid[idx] = true;
     }
@@ -979,6 +982,8 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
 }
 
 extern "C" __attribute__((visibility("default"))) int wpr_sdl_main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
   std::string dataRoot = "/data/storage/el2/base/haps/entry/files/wpr";
   const char *envRoot = getenv("WPR_DATA_ROOT");
   if (envRoot && *envRoot) dataRoot = envRoot;

@@ -865,6 +865,7 @@ static napi_value StartInstall(napi_env env, napi_callback_info info) {
 }
 
 static napi_value GetInstallState(napi_env env, napi_callback_info info) {
+  (void)info;
   return ReturnJson(env, InstallStateJson());
 }
 

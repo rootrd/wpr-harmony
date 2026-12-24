@@ -51,7 +51,7 @@ if [ -n "${CXX_INCLUDE:-}" ]; then
   CXX_INC_FLAGS=(-isystem "$CXX_INCLUDE")
 fi
 "$CXX" --target="$TARGET" --sysroot="$SYSROOT" -fuse-ld=lld -stdlib=libc++ -static-libstdc++ \
-  "${CXX_INC_FLAGS[@]}" -O2 -fPIC -fvisibility=hidden -shared \
+  "${CXX_INC_FLAGS[@]}" -O2 -fPIC -fvisibility=hidden -Wall -Wextra -shared \
   -I"$MONO_PREFIX/include/mono-2.0" "$HOST_SRC" \
   -L"$SYSROOT/usr/lib/$TARGET" -L"$MONO_PREFIX/lib" -Wl,-rpath-link,"$MONO_PREFIX/lib" \
   -lmonosgen-2.0 -lhilog_ndk.z -ldl \
