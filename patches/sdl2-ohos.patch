@@ -1,7 +1,86 @@
+diff --git a/src/core/ohos/SDL_ohos.cpp b/src/core/ohos/SDL_ohos.cpp
+index cfe8708..dab57f9 100644
+--- a/src/core/ohos/SDL_ohos.cpp
++++ b/src/core/ohos/SDL_ohos.cpp
+@@ -606,6 +606,10 @@ static void OHOS_NAPI_NativeSetup(void)
+     SDL_AtomicSet(&bPermissionRequestPending, SDL_FALSE);
+     SDL_AtomicSet(&bQuit, SDL_FALSE);
+ 
++    if (g_ohosPageMutex != nullptr) {
++        SDL_DestroyMutex(g_ohosPageMutex);
++        g_ohosPageMutex = nullptr;
++    }
+     g_ohosPageMutex = SDL_CreateMutex();
+     return;
+ }
+@@ -617,6 +621,14 @@ static napi_value OHOS_NAPI_Init(napi_env env, napi_callback_info info)
+     }
+     g_napiCallback->mainThreadId = std::this_thread::get_id();
+     OHOS_NAPI_NativeSetup();
++    if (g_napiCallback->callbackRef != nullptr) {
++        napi_delete_reference(env, g_napiCallback->callbackRef);
++        g_napiCallback->callbackRef = nullptr;
++    }
++    if (g_napiCallback->tsfn != nullptr) {
++        napi_release_threadsafe_function(g_napiCallback->tsfn, napi_tsfn_release);
++        g_napiCallback->tsfn = nullptr;
++    }
+     g_napiCallback->env = env;
+     size_t argc = 1;
+     napi_value args[1] = {nullptr};
+@@ -750,6 +762,37 @@ static napi_value OHOS_NAPI_SDLAppEntry(napi_env env, napi_callback_info info)
+ 
+ /* StardewHOS: 游戏线程是否还在跑 —— MonoGame 退出会 SDL_Quit，VIDEO 子系统随之注销。
+  * 外壳（ArkTS）每 2 秒轮询一次，游戏退出后切回启动页，避免留下黑屏。 */
++// WPR A4: non-blocking quit request (safe to call from ArkUI thread).
++static napi_value OHOS_NativeRequestQuit(napi_env env, napi_callback_info info)
++{
++    (void)info;
++    SDL_AtomicSet(&bQuit, SDL_TRUE);
++    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
++    SDL_SendQuit();
++    return nullptr;
++}
++
++static napi_value OHOS_NativeRunningThreads(napi_env env, napi_callback_info info)
++{
++    (void)info;
++    napi_value out = nullptr;
++    napi_create_int32(env, OHOS_GetMainThreadsRunning(), &out);
++    return out;
++}
++
++static napi_value OHOS_NativeReleaseSession(napi_env env, napi_callback_info info)
++{
++    (void)info;
++    bool ok = (OHOS_GetMainThreadsRunning() == 0);
++    if (ok) {
++        OHOS_ReleaseSessionResources();
++        SDL_AtomicSet(&bQuit, SDL_FALSE);
++    }
++    napi_value out = nullptr;
++    napi_get_boolean(env, ok, &out);
++    return out;
++}
++
+ static napi_value OHOS_NAPI_GameRunning(napi_env env, napi_callback_info info)
+ {
+     napi_value result;
+@@ -846,6 +889,9 @@ napi_value SDLNapi::Init(napi_env env, napi_value exports)
+         {"onNativeKeyboardFocusLost", nullptr, OHOS_OnNativeKeyboardFocusLost, nullptr, nullptr, nullptr, napi_default,
+          nullptr},
+         {"nativeSendQuit", nullptr, OHOS_NativeSendQuit, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"nativeRequestQuit", nullptr, OHOS_NativeRequestQuit, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"nativeRunningThreads", nullptr, OHOS_NativeRunningThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
++        {"nativeReleaseSession", nullptr, OHOS_NativeReleaseSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"nativeResume", nullptr, OHOS_NativeResume, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"nativePause", nullptr, OHOS_NativePause, nullptr, nullptr, nullptr, napi_default, nullptr},
+         {"nativePermissionResult", nullptr, OHOS_NativePermissionResult, nullptr, nullptr, nullptr, napi_default,
 diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcomponent.cpp
+index 8cdb836..3889adc 100644
 --- a/src/core/ohos/SDL_ohos_xcomponent.cpp
 +++ b/src/core/ohos/SDL_ohos_xcomponent.cpp
-@@ -52,6 +52,7 @@
+@@ -52,6 +52,7 @@ extern "C" {
  #include <unistd.h>
  #include <ace/xcomponent/native_interface_xcomponent.h>
  #include "SDL_ohos_xcomponent.h"
@@ -9,11 +88,10 @@ diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcom
  #include "adapter_c/adapter_c.h"
  #include "SDL_ohosplugin.h"
  
-@@ -59,6 +60,23 @@
- 
+@@ -60,6 +61,23 @@ extern "C" {
  static OH_NativeXComponent_Callback callback;
  static OH_NativeXComponent_MouseEvent_Callback mouseCallback;
-+
+ 
 +/* OHOS fullscreen scaling: remember the real XComponent surface pixel size. SDL keeps the
 + * logical window size requested by the app (FNA backbuffer); FNA3D uses this real surface
 + * size to letterbox/upscale the backbuffer onto the full-screen XComponent. */
@@ -30,10 +108,11 @@ diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcom
 +    return 1;
 +}
 +}
- 
++
  static std::string GetXComponentIdByNative(OH_NativeXComponent *component)
  {
-@@ -123,6 +141,9 @@
+     char idStr[OH_XCOMPONENT_ID_LEN_MAX + 1] = {'\0'};
+@@ -123,6 +141,9 @@ static void OnSurfaceCreatedCB(OH_NativeXComponent *component, void *window)
      OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
      OH_NativeXComponent_GetXComponentOffset(component, window, &offsetX, &offsetY);
  
@@ -43,7 +122,16 @@ diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcom
      std::string curXComponentId = GetXComponentIdByNative(component);
      if (curXComponentId.empty()) {
          SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "get xComponent error");
-@@ -150,7 +171,9 @@
+@@ -133,7 +154,7 @@ static void OnSurfaceCreatedCB(OH_NativeXComponent *component, void *window)
+     SDL_LockMutex(g_ohosPageMutex);
+     SDL_WindowData *data = OhosPluginManager::GetInstance()->GetWindowDataByXComponent(component);
+     if (data == nullptr) {
+-        SDL_WindowData *data = (SDL_WindowData *)SDL_malloc(sizeof(SDL_WindowData));
++        SDL_WindowData *data = (SDL_WindowData *)SDL_calloc(1, sizeof(SDL_WindowData));
+         setWindowDataValue(data, width, height, offsetX, offsetY, window);
+         OhosPluginManager::GetInstance()->SetNativeXComponentList(component, data);
+     } else {
+@@ -150,7 +171,9 @@ static void OnSurfaceChangedCB(OH_NativeXComponent *component, void *window)
      double offsetY;
      OH_NativeXComponent_GetXComponentSize(component, window, &width, &height);
      OH_NativeXComponent_GetXComponentOffset(component, window, &offsetX, &offsetY);
@@ -54,15 +142,1014 @@ diff --git a/src/core/ohos/SDL_ohos_xcomponent.cpp b/src/core/ohos/SDL_ohos_xcom
  
      SDL_LockMutex(g_ohosPageMutex);
      SDL_WindowData *data = OhosPluginManager::GetInstance()->GetWindowDataByXComponent(component);
+@@ -177,6 +200,12 @@ static void OnSurfaceDestroyedCB(OH_NativeXComponent *component, void *window)
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "get xComponent error");
+         return;
+     }
++    // WPR A4: release per-surface plugin bookkeeping (notably for root XComponents,
++    // whose SDL_DestroyWindow/ClearPluginData path is never invoked). Idempotent.
++    SDL_LockMutex(g_ohosPageMutex);
++    pthread_t t = OhosPluginManager::GetInstance()->GetThreadIdFromXComponentId(curXComponentId);
++    OhosPluginManager::GetInstance()->ClearPluginManagerData(curXComponentId, component, t);
++    SDL_UnlockMutex(g_ohosPageMutex);
+ }
+ 
+ /* Key */
+diff --git a/src/core/ohos/SDL_ohosplugin.cpp b/src/core/ohos/SDL_ohosplugin.cpp
+index dda0623..bba8f85 100644
+--- a/src/core/ohos/SDL_ohosplugin.cpp
++++ b/src/core/ohos/SDL_ohosplugin.cpp
+@@ -1,159 +1,155 @@
+-/*
+- * Copyright (c) 2023 Huawei Device Co., Ltd.
+- * Licensed under the Apache License, Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-#include <string>
+-#include <vector>
+-#include <thread>
+-#include <sstream>
+-#include <ace/xcomponent/native_interface_xcomponent.h>
+-
+-#include "SDL_log.h"
+-#include "SDL_ohosplugin.h"
+-
+-OhosPluginManager OhosPluginManager::pluginManager;
+-static SDL_bool windowCondition = SDL_FALSE;
+-OhosPluginManager::~OhosPluginManager()
+-{
+-    for (auto iter = nativeXComponentMap.begin(); iter != nativeXComponentMap.end(); ++iter) {
+-        if (nullptr != iter->second) {
+-            delete iter->second;
+-            iter->second = nullptr;
+-        }
+-    }
+-    nativeXComponentMap.clear();
+-}
+-
+-void OhosPluginManager::SetNativeXComponent(std::string &id, OH_NativeXComponent *nativeXComponent)
+-{
+-    if (nullptr == nativeXComponent) {
+-        return;
+-    }
+-
+-    nativeXComponentMap[id] = nativeXComponent;
+-}
+-
+-void OhosPluginManager::AddXcomPomentIdForThread(std::string &xCompentId, pthread_t threadId)
+-{
+-    auto it = threadXcompentList.find(threadId);
+-    if (it != threadXcompentList.end()) {
+-        std::vector<std::string> &values = it->second;
+-        auto itVec = std::find(values.begin(), values.end(), xCompentId);
+-        if (itVec == values.end()) {
+-            values.push_back(xCompentId);
+-        }
+-    } else {
+-        std::vector<std::string> values;
+-        values.push_back(xCompentId);
+-        threadXcompentList.insert(std::make_pair(threadId, values));
+-    }
+-    return;
+-}
+-
+-bool OhosPluginManager::FindNativeXcomPoment(std::string &id, OH_NativeXComponent **nativeXComponent)
+-{
+-    if (nativeXComponentMap.find(id) != nativeXComponentMap.end()) {
+-        *nativeXComponent = nativeXComponentMap[id];
+-        return true;
+-    } else {
+-        return false;
+-    }
+-}
+-
+-bool OhosPluginManager::FindNativeWindow(OH_NativeXComponent *nativeXComponent, SDL_WindowData **window)
+-{
+-    if (nativeXComponentList.find(nativeXComponent) != nativeXComponentList.end()) {
+-        *window = nativeXComponentList[nativeXComponent];
+-    } else {
+-        return false;
+-    }
+-    return true;
+-}
+-
+-void OhosPluginManager::SetNativeXComponentList(OH_NativeXComponent *component, SDL_WindowData *data)
+-{
+-    if (nullptr == data || nullptr == component) {
+-        return;
+-    }
+-    if (nativeXComponentList.find(component) == nativeXComponentList.end()) {
+-        nativeXComponentList[component] = data;
+-        return;
+-    }
+-
+-    if (nativeXComponentList[component] != data) {
+-        SDL_WindowData *tmp = nativeXComponentList[component];
+-        if (tmp != nullptr) {
+-            delete tmp;
+-            tmp = nullptr;
+-        }
+-        nativeXComponentList[component] = data;
+-    }
+-}
+-
+-SDL_WindowData* OhosPluginManager::GetWindowDataByXComponent(OH_NativeXComponent *component)
+-{
+-    if (nullptr == component) {
+-        return nullptr;
+-    }
+-    if (nativeXComponentList.find(component) == nativeXComponentList.end()) {
+-        return nullptr;
+-    }
+-
+-    return nativeXComponentList[component];
+-}
+-
+-pthread_t OhosPluginManager::GetThreadIdFromXComponentId(std::string &id)
+-{
+-    for (auto &threadIdAndXComponentId : threadXcompentList) {
+-        for (auto &idStr : threadIdAndXComponentId.second) {
+-            if (id == idStr) {
+-                return threadIdAndXComponentId.first;
+-            }
+-        }
+-    }
+-    return -1;
+-}
+-
+-int OhosPluginManager::ClearPluginManagerData(std::string &id, OH_NativeXComponent *component, pthread_t threadId)
+-{
+-    if (nullptr == component) {
+-        return -1;
+-    }
+-    
+-    if (nativeXComponentMap.find(id) != nativeXComponentMap.end()) {
+-        nativeXComponentMap.erase(id);
+-    } else {
+-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "This xComponentId: %s not in nativeXComponentMap", id.c_str());
+-    }
+-    if (nativeXComponentList.find(component) != nativeXComponentList.end()) {
+-        SDL_free(nativeXComponentList[component]);
+-        nativeXComponentList.erase(component);
+-    } else {
+-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "this xComponent not in nativeXComponentList");
+-    }
+-    
+-    if (threadXcompentList.find(threadId) != threadXcompentList.end()) {
+-        for (auto iter = threadXcompentList[threadId].begin(); iter != threadXcompentList[threadId].end();) {
+-            if (*iter == id) {
+-                iter = threadXcompentList[threadId].erase(iter);
+-            } else {
+-                ++iter;
+-            }
+-        }
+-        if (threadXcompentList[threadId].empty()) {
+-            threadXcompentList.erase(threadId);
+-        }
+-    }
+-    return 0;
+-}
++/*
++ * Copyright (c) 2023 Huawei Device Co., Ltd.
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <string>
++#include <vector>
++#include <thread>
++#include <sstream>
++#include <ace/xcomponent/native_interface_xcomponent.h>
++
++#include "SDL_log.h"
++#include "SDL_ohosplugin.h"
++
++OhosPluginManager OhosPluginManager::pluginManager;
++static SDL_bool windowCondition = SDL_FALSE;
++OhosPluginManager::~OhosPluginManager()
++{
++    for (auto iter = nativeXComponentMap.begin(); iter != nativeXComponentMap.end(); ++iter) {
++        if (nullptr != iter->second) {
++            SDL_free(iter->second);
++            iter->second = nullptr;
++        }
++    }
++    nativeXComponentMap.clear();
++}
++
++void OhosPluginManager::SetNativeXComponent(std::string &id, OH_NativeXComponent *nativeXComponent)
++{
++    if (nullptr == nativeXComponent) {
++        return;
++    }
++
++    nativeXComponentMap[id] = nativeXComponent;
++}
++
++void OhosPluginManager::AddXcomPomentIdForThread(std::string &xCompentId, pthread_t threadId)
++{
++    auto it = threadXcompentList.find(threadId);
++    if (it != threadXcompentList.end()) {
++        std::vector<std::string> &values = it->second;
++        auto itVec = std::find(values.begin(), values.end(), xCompentId);
++        if (itVec == values.end()) {
++            values.push_back(xCompentId);
++        }
++    } else {
++        std::vector<std::string> values;
++        values.push_back(xCompentId);
++        threadXcompentList.insert(std::make_pair(threadId, values));
++    }
++    return;
++}
++
++bool OhosPluginManager::FindNativeXcomPoment(std::string &id, OH_NativeXComponent **nativeXComponent)
++{
++    if (nativeXComponentMap.find(id) != nativeXComponentMap.end()) {
++        *nativeXComponent = nativeXComponentMap[id];
++        return true;
++    } else {
++        return false;
++    }
++}
++
++bool OhosPluginManager::FindNativeWindow(OH_NativeXComponent *nativeXComponent, SDL_WindowData **window)
++{
++    if (nativeXComponentList.find(nativeXComponent) != nativeXComponentList.end()) {
++        *window = nativeXComponentList[nativeXComponent];
++    } else {
++        return false;
++    }
++    return true;
++}
++
++void OhosPluginManager::SetNativeXComponentList(OH_NativeXComponent *component, SDL_WindowData *data)
++{
++    if (nullptr == data || nullptr == component) {
++        return;
++    }
++    if (nativeXComponentList.find(component) == nativeXComponentList.end()) {
++        nativeXComponentList[component] = data;
++        return;
++    }
++
++    if (nativeXComponentList[component] != data) {
++        SDL_WindowData *tmp = nativeXComponentList[component];
++        if (tmp != nullptr) {
++            SDL_free(tmp);
++            tmp = nullptr;
++        }
++        nativeXComponentList[component] = data;
++    }
++}
++
++SDL_WindowData* OhosPluginManager::GetWindowDataByXComponent(OH_NativeXComponent *component)
++{
++    if (nullptr == component) {
++        return nullptr;
++    }
++    if (nativeXComponentList.find(component) == nativeXComponentList.end()) {
++        return nullptr;
++    }
++
++    return nativeXComponentList[component];
++}
++
++pthread_t OhosPluginManager::GetThreadIdFromXComponentId(std::string &id)
++{
++    for (auto &threadIdAndXComponentId : threadXcompentList) {
++        for (auto &idStr : threadIdAndXComponentId.second) {
++            if (id == idStr) {
++                return threadIdAndXComponentId.first;
++            }
++        }
++    }
++    return -1;
++}
++
++int OhosPluginManager::ClearPluginManagerData(std::string &id, OH_NativeXComponent *component, pthread_t threadId)
++{
++    if (nullptr == component) {
++        return -1;
++    }
++    
++    if (nativeXComponentMap.find(id) != nativeXComponentMap.end()) {
++        nativeXComponentMap.erase(id);
++    }
++    if (nativeXComponentList.find(component) != nativeXComponentList.end()) {
++        SDL_free(nativeXComponentList[component]);
++        nativeXComponentList.erase(component);
++    }
++    
++    if (threadXcompentList.find(threadId) != threadXcompentList.end()) {
++        for (auto iter = threadXcompentList[threadId].begin(); iter != threadXcompentList[threadId].end();) {
++            if (*iter == id) {
++                iter = threadXcompentList[threadId].erase(iter);
++            } else {
++                ++iter;
++            }
++        }
++        if (threadXcompentList[threadId].empty()) {
++            threadXcompentList.erase(threadId);
++        }
++    }
++    return 0;
++}
+diff --git a/src/core/ohos/SDL_ohosthreadsafe.cpp b/src/core/ohos/SDL_ohosthreadsafe.cpp
+index 818e113..6baf58e 100644
+--- a/src/core/ohos/SDL_ohosthreadsafe.cpp
++++ b/src/core/ohos/SDL_ohosthreadsafe.cpp
+@@ -19,10 +19,13 @@
+ #include <memory>
+ #include <unordered_map>
+ #include <set>
++#include <vector>
++#include <mutex>
+ #include "adapter_c/adapter_c.h"
+ #include "cJSON.h"
+ extern "C" {
+ #include "../../thread/SDL_systhread.h"
++#include "SDL.h"
+ }
+ #include <multimedia/image_framework/image_mdk_common.h>
+ #include <multimedia/image_framework/image_pixel_map_mdk.h>
+@@ -37,6 +40,10 @@ std::unique_ptr<NapiCallbackContext> g_napiCallback = nullptr;
+ #define      OHOS_THREAD_NAME     "threadname"
+ static int g_threadName = 0;
+ static std::set<SDL_Thread *> gSdlMainThreadList;
++static std::mutex gMainThreadMutex;
++static int gMainThreadsRunning = 0;
++static std::mutex gMainLibraryMutex;
++static std::unordered_map<std::string, void *> gMainLibraryHandles;
+ 
+ typedef void (*OHOS_TS_Fuction)(const cJSON *root);
+ 
+@@ -391,6 +398,10 @@ void OHOS_TS_Call(napi_env env, napi_value jsCb, void *context, void *data)
+     if (data == nullptr) {
+         return;
+     }
++    if (g_napiCallback == nullptr) {
++        free(data);
++        return;
++    }
+     cJSON *root = (cJSON*)data;
+     cJSON *json = cJSON_GetObjectItem(root, OHOS_TS_CALLBACK_TYPE);
+     if (json == nullptr) {
+@@ -408,9 +419,24 @@ void OHOS_TS_Call(napi_env env, napi_value jsCb, void *context, void *data)
+ static int OHOS_RunMain(void *mainFucInfo)
+ {
+     OhosSDLEntryInfo *info = (OhosSDLEntryInfo *)mainFucInfo;
+-    void *libraryHandle;
++    void *libraryHandle = nullptr;
++    // WPR A4: keep the main entry library (libwprhost.so) mapped for the whole process.
++    // Mono root domain and native callbacks registered into Mono live in this library;
++    // dlclose() between sessions invalidates callbacks and resets the static root handle.
++    {
++        std::lock_guard<std::mutex> libLock(gMainLibraryMutex);
++        auto it = gMainLibraryHandles.find(info->libraryFile);
++        if (it != gMainLibraryHandles.end()) {
++            libraryHandle = it->second;
++        } else {
++            libraryHandle = dlopen(info->libraryFile, RTLD_GLOBAL);
++            if (libraryHandle != nullptr) {
++                gMainLibraryHandles[info->libraryFile] = libraryHandle;
++            }
++        }
++    }
+     do {
+-        libraryHandle = dlopen(info->libraryFile, RTLD_GLOBAL);
++        if (!libraryHandle) break;
+         if (!libraryHandle) {
+             break;
+         }
+@@ -420,37 +446,92 @@ static int OHOS_RunMain(void *mainFucInfo)
+         }
+         SDL_main(info->argcs, info->argvs);
+     } while (0);
++
++    // WPR A4: tear down SDL video/audio/event subsystems on the owning thread
++    // before releasing the handle so audio threads, GL context and window resources
++    // are closed deterministically at the end of each game session.
++    if (SDL_WasInit(SDL_INIT_EVERYTHING) != 0) {
++        SDL_Quit();
++    }
++
+     for (int i = 0; i < info->argcs; ++i) {
+         SDL_free(info->argvs[i]);
+     }
+     SDL_small_free(info->argvs, SDL_TRUE);
+     SDL_free(info->functionName);
+-    if (libraryHandle != nullptr) {
+-        dlclose(libraryHandle);
+-    }
++    // Intentionally NOT dlclose(libraryHandle): cached in gMainLibraryHandles (WPR A4).
+     SDL_free(info->libraryFile);
+     SDL_free(info);
++    {
++        std::lock_guard<std::mutex> lock(gMainThreadMutex);
++        if (gMainThreadsRunning > 0) gMainThreadsRunning--;
++    }
+     return 0;
+ }
+ 
+ SDL_bool OHOS_RunThread(OhosSDLEntryInfo *info)
+ {
+-    const size_t stacksize = 1024 * 1024 * 1024; /* OHOS port: was 64KB - Maleoon bisheng shader compiler (LLVM-based) recurses deep */
++    const size_t stacksize = 1024 * 1024 * 1024; /* OHOS port: Maleoon bisheng shader compiler recurses deep */
++    std::lock_guard<std::mutex> lock(gMainThreadMutex);
+     g_threadName++;
+     std::string threadname = OHOS_THREAD_NAME + g_threadName;
+-    SDL_Thread *gSdlMainThread = SDL_CreateThreadInternal(OHOS_RunMain, threadname.c_str(), stacksize, info);
+-    gSdlMainThreadList.insert(gSdlMainThread);
+-    return gSdlMainThread == NULL ? SDL_FALSE : SDL_TRUE;
++    // Increment running count under lock BEFORE starting the thread so OHOS_RunMain
++    // cannot decrement past zero on an instant-exit run.
++    gMainThreadsRunning++;
++    SDL_Thread *t = SDL_CreateThreadInternal(OHOS_RunMain, threadname.c_str(), stacksize, info);
++    if (t == NULL) {
++        gMainThreadsRunning--;
++        return SDL_FALSE;
++    }
++    gSdlMainThreadList.insert(t);
++    return SDL_TRUE;
+ }
+ 
+-void OHOS_ThreadExit(void)
++int OHOS_GetMainThreadsRunning(void)
++{
++    std::lock_guard<std::mutex> lock(gMainThreadMutex);
++    return gMainThreadsRunning;
++}
++
++static void OHOS_JoinAndClearThreadSet(void)
+ {
+-    for (SDL_Thread *thread:gSdlMainThreadList) {
+-        if (thread != NULL) {
+-            SDL_WaitThread(thread, NULL);
++    std::vector<SDL_Thread *> finished;
++    {
++        std::lock_guard<std::mutex> lock(gMainThreadMutex);
++        for (SDL_Thread *t : gSdlMainThreadList) {
++            if (t != NULL) finished.push_back(t);
+         }
++        gSdlMainThreadList.clear();
+     }
+-    napi_release_threadsafe_function(g_napiCallback->tsfn, napi_tsfn_release);
+-    g_napiCallback->tsfn = nullptr;
+-    g_napiCallback = NULL;
+-}
+\ No newline at end of file
++    for (SDL_Thread *t : finished) {
++        SDL_WaitThread(t, NULL); // releases SDL_Thread struct; callers join only when running count == 0
++    }
++}
++
++static void OHOS_ReleaseNapiContext(void)
++{
++    if (g_napiCallback == nullptr) return;
++    if (g_napiCallback->tsfn != nullptr) {
++        napi_release_threadsafe_function(g_napiCallback->tsfn, napi_tsfn_release);
++        g_napiCallback->tsfn = nullptr;
++    }
++    if (g_napiCallback->callbackRef != nullptr && g_napiCallback->env != nullptr) {
++        napi_delete_reference(g_napiCallback->env, g_napiCallback->callbackRef);
++        g_napiCallback->callbackRef = nullptr;
++    }
++    g_napiCallback.reset();
++}
++
++void OHOS_ThreadExit(void)
++{
++    OHOS_JoinAndClearThreadSet();
++    OHOS_ReleaseNapiContext();
++}
++
++void OHOS_ReleaseSessionResources(void)
++{
++    // Only release once all game main threads have terminated (their SDL_Quit already ran).
++    if (OHOS_GetMainThreadsRunning() > 0) return;
++    OHOS_JoinAndClearThreadSet();
++    OHOS_ReleaseNapiContext();
++}
+diff --git a/src/core/ohos/SDL_ohosthreadsafe.h b/src/core/ohos/SDL_ohosthreadsafe.h
+index fab0698..bb6a5db 100644
+--- a/src/core/ohos/SDL_ohosthreadsafe.h
++++ b/src/core/ohos/SDL_ohosthreadsafe.h
+@@ -1,54 +1,58 @@
+-/*
+- * Copyright (c) 2023 Huawei Device Co., Ltd.
+- * Licensed under the Apache License,Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-#ifndef SDL_OHOSTHREADSAFE_H
+-#define SDL_OHOSTHREADSAFE_H
+-
+-#include "SDL_stdinc.h"
+-#include "SDL_atomic.h"
+-#include "SDL_surface.h"
+-#include "cJSON.h"
+-#include "SDL_ohos_tstype.h"
+-
+-typedef int (*SdlMainFunc)(int argc, char *argv[]);
+-typedef struct {
+-    char **argvs;
+-    int argcs;
+-    char *functionName;
+-    char *libraryFile;
+-} OhosSDLEntryInfo;
+-
+-#ifdef __cplusplus
+-/* *INDENT-OFF* */
+-extern "C" {
+-/* *INDENT-ON* */
+-#endif
+-
+-void OHOS_TS_Call(napi_env env, napi_value jsCb, void *context, void *data);
+-
+-SDL_bool OHOS_RunThread(OhosSDLEntryInfo *info);
+-
+-void OHOS_ThreadExit(void);
+-
+-void OHOS_TS_GetWindowId(const cJSON *root);
+-
+-/* Ends C function definitions when using C++ */
+-#ifdef __cplusplus
+-/* *INDENT-OFF* */
+-}
+-/* *INDENT-ON* */
+-#endif
+-
+-#endif // SDL_OHOSTHREADSAFE_H
++/*
++ * Copyright (c) 2023 Huawei Device Co., Ltd.
++ * Licensed under the Apache License,Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef SDL_OHOSTHREADSAFE_H
++#define SDL_OHOSTHREADSAFE_H
++
++#include "SDL_stdinc.h"
++#include "SDL_atomic.h"
++#include "SDL_surface.h"
++#include "cJSON.h"
++#include "SDL_ohos_tstype.h"
++
++typedef int (*SdlMainFunc)(int argc, char *argv[]);
++typedef struct {
++    char **argvs;
++    int argcs;
++    char *functionName;
++    char *libraryFile;
++} OhosSDLEntryInfo;
++
++#ifdef __cplusplus
++/* *INDENT-OFF* */
++extern "C" {
++/* *INDENT-ON* */
++#endif
++
++void OHOS_TS_Call(napi_env env, napi_value jsCb, void *context, void *data);
++
++SDL_bool OHOS_RunThread(OhosSDLEntryInfo *info);
++
++void OHOS_ThreadExit(void);
++
++int OHOS_GetMainThreadsRunning(void);
++
++void OHOS_ReleaseSessionResources(void);
++
++void OHOS_TS_GetWindowId(const cJSON *root);
++
++/* Ends C function definitions when using C++ */
++#ifdef __cplusplus
++/* *INDENT-OFF* */
++}
++/* *INDENT-ON* */
++#endif
++
++#endif // SDL_OHOSTHREADSAFE_H
+diff --git a/src/video/ohos/SDL_ohosgl.c b/src/video/ohos/SDL_ohosgl.c
+index 2adb58a..4bb0d9c 100644
+--- a/src/video/ohos/SDL_ohosgl.c
++++ b/src/video/ohos/SDL_ohosgl.c
+@@ -1,82 +1,82 @@
+-/*
+- * Copyright (c) 2023 Huawei Device Co., Ltd.
+- * Licensed under the Apache License,Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-#include "../../SDL_internal.h"
+-
+-#ifdef SDL_VIDEO_DRIVER_OHOS
+-#if SDL_VIDEO_DRIVER_OHOS
+-#endif
+-
+-/* OHOS SDL video driver implementation */
+-
+-#include "SDL_video.h"
+-#include "../SDL_egl_c.h"
+-#include "SDL_ohoswindow.h"
+-
+-#include "SDL_ohosvideo.h"
+-#include "SDL_ohosgl.h"
+-#include "../../core/ohos/SDL_ohos.h"
+-
+-#include <dlfcn.h>
+-
+-int OHOS_GLES_MakeCurrent(SDL_VideoDevice *thisDevice, SDL_Window * window, SDL_GLContext context)
+-{
+-    if (window && context) {
+-        return SDL_EGL_MakeCurrent(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent, context);
+-    } else {
+-        return SDL_EGL_MakeCurrent(thisDevice, NULL, NULL);
+-    }
+-}
+-
+-
+-SDL_GLContext OHOS_GLES_CreateContext(SDL_VideoDevice *thisDevice, SDL_Window * window)
+-{
+-    SDL_GLContext ret;
+-    if (window == NULL || window->driverdata == NULL ||
+-        ((SDL_WindowData *) window->driverdata)->egl_xcomponent == NULL) {
+-        /* window creation failed earlier (e.g. EGL surface); avoid NULL-deref crash */
+-        SDL_SetError("OHOS_GLES_CreateContext: window has no EGL surface");
+-        return NULL;
+-    }
+-    OHOS_PAGEMUTEX_LockRunning();
+-    ret = SDL_EGL_CreateContext(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent);
+-    SDL_UnlockMutex(g_ohosPageMutex);
+-    return ret;
+-}
+-
+-
+-int OHOS_GLES_SwapWindow(SDL_VideoDevice *thisDevice, SDL_Window * window)
+-{
+-    int retval;
+-    SDL_LockMutex(g_ohosPageMutex);
+-    /* The following two calls existed in the original Java code
+-     * If you happen to have a device that's affected by their removal,
+-     * please report to Bugzilla. -- Gabriel
+-     */
+-    retval = SDL_EGL_SwapBuffers(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent);
+-    SDL_UnlockMutex(g_ohosPageMutex);
+-
+-    return retval;
+-}
+-
+-
+-int OHOS_GLES_LoadLibrary(SDL_VideoDevice *thisDevice, const char *path)
+-{
+-    return SDL_EGL_LoadLibrary(thisDevice, path, (NativeDisplayType) 0, 0);
+-}
+-
+-#endif /* SDL_VIDEO_DRIVER_OHOS */
+-
+-/* vi: set ts=4 sw=4 expandtab: */
++/*
++ * Copyright (c) 2023 Huawei Device Co., Ltd.
++ * Licensed under the Apache License,Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "../../SDL_internal.h"
++
++#ifdef SDL_VIDEO_DRIVER_OHOS
++#if SDL_VIDEO_DRIVER_OHOS
++#endif
++
++/* OHOS SDL video driver implementation */
++
++#include "SDL_video.h"
++#include "../SDL_egl_c.h"
++#include "SDL_ohoswindow.h"
++
++#include "SDL_ohosvideo.h"
++#include "SDL_ohosgl.h"
++#include "../../core/ohos/SDL_ohos.h"
++
++#include <dlfcn.h>
++
++int OHOS_GLES_MakeCurrent(SDL_VideoDevice *thisDevice, SDL_Window * window, SDL_GLContext context)
++{
++    if (window && context) {
++        return SDL_EGL_MakeCurrent(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent, context);
++    } else {
++        return SDL_EGL_MakeCurrent(thisDevice, NULL, NULL);
++    }
++}
++
++
++SDL_GLContext OHOS_GLES_CreateContext(SDL_VideoDevice *thisDevice, SDL_Window * window)
++{
++    SDL_GLContext ret;
++    if (window == NULL || window->driverdata == NULL ||
++        ((SDL_WindowData *) window->driverdata)->egl_xcomponent == NULL) {
++        /* window creation failed earlier (e.g. EGL surface); avoid NULL-deref crash */
++        SDL_SetError("OHOS_GLES_CreateContext: window has no EGL surface");
++        return NULL;
++    }
++    OHOS_PAGEMUTEX_LockRunning();
++    ret = SDL_EGL_CreateContext(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent);
++    SDL_UnlockMutex(g_ohosPageMutex);
++    return ret;
++}
++
++
++int OHOS_GLES_SwapWindow(SDL_VideoDevice *thisDevice, SDL_Window * window)
++{
++    int retval;
++    SDL_LockMutex(g_ohosPageMutex);
++    /* The following two calls existed in the original Java code
++     * If you happen to have a device that's affected by their removal,
++     * please report to Bugzilla. -- Gabriel
++     */
++    retval = SDL_EGL_SwapBuffers(thisDevice, ((SDL_WindowData *) window->driverdata)->egl_xcomponent);
++    SDL_UnlockMutex(g_ohosPageMutex);
++
++    return retval;
++}
++
++
++int OHOS_GLES_LoadLibrary(SDL_VideoDevice *thisDevice, const char *path)
++{
++    return SDL_EGL_LoadLibrary(thisDevice, path, (NativeDisplayType) 0, 0);
++}
++
++#endif /* SDL_VIDEO_DRIVER_OHOS */
++
++/* vi: set ts=4 sw=4 expandtab: */
 diff --git a/src/video/ohos/SDL_ohostouch.c b/src/video/ohos/SDL_ohostouch.c
+index a4c8812..6b9a8e3 100644
 --- a/src/video/ohos/SDL_ohostouch.c
 +++ b/src/video/ohos/SDL_ohostouch.c
-@@ -67,8 +67,26 @@
- 
-     fingerId = (SDL_FingerID)touchsize->pointerFingerIdIn;
-     if (window->w != 0 && window->h != 0) {
+@@ -1,140 +1,158 @@
+-/*
+- * Copyright (c) 2023 Huawei Device Co., Ltd.
+- * Licensed under the Apache License,Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-#include "../../SDL_internal.h"
+-
+-#ifdef SDL_VIDEO_DRIVER_OHOS
+-#if SDL_VIDEO_DRIVER_OHOS
+-#endif
+-
+-#include "SDL_hints.h"
+-#include "SDL_events.h"
+-#include "SDL_log.h"
+-#include "SDL_ohostouch.h"
+-#include "../../events/SDL_mouse_c.h"
+-#include "../../events/SDL_touch_c.h"
+-#include "../../core/ohos/SDL_ohos.h"
+-
+-#define ACTION_DOWN 0
+-#define ACTION_UP 1
+-
+-/* 待补发的合成鼠标松开（见 ACTION_UP 分支说明） */
+-Uint32 g_shos_up_at = 0;
+-SDL_Window *g_shos_up_win = NULL;
+-SDL_FingerID g_shos_up_fid = 0;
+-float g_shos_up_x = 0.0f, g_shos_up_y = 0.0f, g_shos_up_p = 0.0f;
+-SDL_bool g_shos_up_pending = SDL_FALSE;
+-#define ACTION_MOVE 2
+-#define ACTION_CANCEL 3
+-
+-#define FLOOR_HIGHT 10000
+-
+-void OHOS_InitTouch(void)
+-{
+-}
+-
+-void OHOS_QuitTouch(void)
+-{
+-}
+-
+-void OHOS_OnTouch(SDL_Window *window, OhosTouchId *touchsize)
+-{
+-    SDL_TouchID touchDeviceId = 0;
+-    SDL_FingerID fingerId = 0;
+-    float tempX = 0.0;
+-    float tempY = 0.0;
+-
+-    if (!window) {
+-        return;
+-    }
+-
+-    touchDeviceId = (SDL_TouchID)touchsize->touchDeviceIdIn;
+-    if (SDL_AddTouch(touchDeviceId, SDL_TOUCH_DEVICE_DIRECT, "") < 0) {
+-        SDL_Log("error: can't add touch %s, %d", __FILE__, __LINE__);
+-    }
+-
+-    fingerId = (SDL_FingerID)touchsize->pointerFingerIdIn;
+-    if (window->w != 0 && window->h != 0) {
 -        tempX = floor(touchsize->x * FLOOR_HIGHT) / ((float)window->w * FLOOR_HIGHT);
 -        tempY = floor(touchsize->y * FLOOR_HIGHT) / ((float)window->h * FLOOR_HIGHT);
+-    } else {
+-        tempX = 0.0;
+-        tempY = 0.0;
+-    }
+-    SDL_Log("[sdhos] OHOS_OnTouch action=%d x=%.1f y=%.1f norm=%.3f,%.3f win=%dx%d", touchsize->action, touchsize->x, touchsize->y, tempX, tempY, window->w, window->h);
+-    // StardewHOS: 99966b2189e6647865f688659f509f206807/952e76d8712670b9Ff08MonoGame 572865e09f206807712670b965f65c06575068075f5296f6Ff09
+-    {
+-        extern void SDL_SetKeyboardFocus(SDL_Window *window);
+-        extern void SDL_SetMouseFocus(SDL_Window *window);
+-        extern SDL_Window *SDL_GetMouseFocus(void);
+-        extern int SDL_SendWindowEvent(SDL_Window *window, Uint8 windowevent, int data1, int data2);
+-        if (window && SDL_GetMouseFocus() != window) {
+-            SDL_SetKeyboardFocus(window);
+-            SDL_SetMouseFocus(window);
+-            SDL_Log("[sdhos] focus applied on first touch");
+-        }
+-        /* 每次触摸都补一次窗口事件：MOUSE_FOCUS(0x400) 标志缺失时 MonoGame 把鼠标坐标强制归零 */
+-        if (window) {
+-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_ENTER, 0, 0);
+-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_FOCUS_GAINED, 0, 0);
+-        }
+-    }
+-    switch (touchsize->action) {
+-        case ACTION_DOWN:
+-//      case ACTION_POINTER_DOWN:
+-            SDL_SendTouch(touchDeviceId, fingerId, window, SDL_TRUE, tempX, tempY, touchsize->p);
+-            break;
+-
+-        case ACTION_MOVE:
+-            SDL_SendTouchMotion(touchDeviceId, fingerId, window, tempX, tempY, touchsize->p);
+-            break;
+-
+-        case ACTION_UP:
+-            /* StardewHOS: 手指 down->up 间隔常 <1ms，SDL 合成的鼠标会在同一帧内 press+release；
+-             * 游戏每 ~16ms 才轮询鼠标 → 永远看不到"按下"（真机证据：L=Pressed 从未出现，
+-             * 表现为按钮点不动、只有拖拽/悬停生效）。把 up 推迟 90ms（约 5 帧）再补发。 */
+-            g_shos_up_at = SDL_GetTicks() + 90;
+-            g_shos_up_win = window;
+-            g_shos_up_fid = fingerId;
+-            g_shos_up_x = tempX;
+-            g_shos_up_y = tempY;
+-            g_shos_up_p = touchsize->p;
+-            g_shos_up_pending = SDL_TRUE;
+-            break;
+-
+-        default:
+-            break;
+-    }
+-}
+-
+-/* 每帧由 PumpEvents 调用：到点后补发被推迟的手指抬起 */
+-void OHOS_TouchFlushPending(void)
+-{
+-    if (!g_shos_up_pending) {
+-        return;
+-    }
+-    if ((Sint32)(SDL_GetTicks() - g_shos_up_at) < 0) {
+-        return;
+-    }
+-    g_shos_up_pending = SDL_FALSE;
+-    {
+-        const int touchDeviceId = 0;
+-        SDL_SendTouch(touchDeviceId, g_shos_up_fid, g_shos_up_win, SDL_FALSE, g_shos_up_x, g_shos_up_y, g_shos_up_p);
+-    }
+-}
+-
+-#endif /* SDL_VIDEO_DRIVER_OHOS */
+-
+-/* vi: set ts=4 sw=4 expandtab: */
++/*
++ * Copyright (c) 2023 Huawei Device Co., Ltd.
++ * Licensed under the Apache License,Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "../../SDL_internal.h"
++
++#ifdef SDL_VIDEO_DRIVER_OHOS
++#if SDL_VIDEO_DRIVER_OHOS
++#endif
++
++#include "SDL_hints.h"
++#include "SDL_events.h"
++#include "SDL_log.h"
++#include "SDL_ohostouch.h"
++#include "../../events/SDL_mouse_c.h"
++#include "../../events/SDL_touch_c.h"
++#include "../../core/ohos/SDL_ohos.h"
++
++#define ACTION_DOWN 0
++#define ACTION_UP 1
++
++/* 待补发的合成鼠标松开（见 ACTION_UP 分支说明） */
++Uint32 g_shos_up_at = 0;
++SDL_Window *g_shos_up_win = NULL;
++SDL_FingerID g_shos_up_fid = 0;
++float g_shos_up_x = 0.0f, g_shos_up_y = 0.0f, g_shos_up_p = 0.0f;
++SDL_bool g_shos_up_pending = SDL_FALSE;
++#define ACTION_MOVE 2
++#define ACTION_CANCEL 3
++
++#define FLOOR_HIGHT 10000
++
++void OHOS_InitTouch(void)
++{
++}
++
++void OHOS_QuitTouch(void)
++{
++}
++
++void OHOS_OnTouch(SDL_Window *window, OhosTouchId *touchsize)
++{
++    SDL_TouchID touchDeviceId = 0;
++    SDL_FingerID fingerId = 0;
++    float tempX = 0.0;
++    float tempY = 0.0;
++
++    if (!window) {
++        return;
++    }
++
++    touchDeviceId = (SDL_TouchID)touchsize->touchDeviceIdIn;
++    if (SDL_AddTouch(touchDeviceId, SDL_TOUCH_DEVICE_DIRECT, "") < 0) {
++        SDL_Log("error: can't add touch %s, %d", __FILE__, __LINE__);
++    }
++
++    fingerId = (SDL_FingerID)touchsize->pointerFingerIdIn;
++    if (window->w != 0 && window->h != 0) {
 +        extern int SDL_OHOS_GetSurfaceSize(int *w, int *h);
 +        int sw = 0, sh = 0;
 +        if (SDL_OHOS_GetSurfaceSize(&sw, &sh) && sw > 0 && sh > 0) {
@@ -83,34 +1170,686 @@ diff --git a/src/video/ohos/SDL_ohostouch.c b/src/video/ohos/SDL_ohostouch.c
 +            tempX = floor(touchsize->x * FLOOR_HIGHT) / ((float)window->w * FLOOR_HIGHT);
 +            tempY = floor(touchsize->y * FLOOR_HIGHT) / ((float)window->h * FLOOR_HIGHT);
 +        }
-     } else {
-         tempX = 0.0;
-         tempY = 0.0;
++    } else {
++        tempX = 0.0;
++        tempY = 0.0;
++    }
++    SDL_Log("[sdhos] OHOS_OnTouch action=%d x=%.1f y=%.1f norm=%.3f,%.3f win=%dx%d", touchsize->action, touchsize->x, touchsize->y, tempX, tempY, window->w, window->h);
++    // StardewHOS: 99966b2189e6647865f688659f509f206807/952e76d8712670b9Ff08MonoGame 572865e09f206807712670b965f65c06575068075f5296f6Ff09
++    {
++        extern void SDL_SetKeyboardFocus(SDL_Window *window);
++        extern void SDL_SetMouseFocus(SDL_Window *window);
++        extern SDL_Window *SDL_GetMouseFocus(void);
++        extern int SDL_SendWindowEvent(SDL_Window *window, Uint8 windowevent, int data1, int data2);
++        if (window && SDL_GetMouseFocus() != window) {
++            SDL_SetKeyboardFocus(window);
++            SDL_SetMouseFocus(window);
++            SDL_Log("[sdhos] focus applied on first touch");
++        }
++        /* 每次触摸都补一次窗口事件：MOUSE_FOCUS(0x400) 标志缺失时 MonoGame 把鼠标坐标强制归零 */
++        if (window) {
++            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_ENTER, 0, 0);
++            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_FOCUS_GAINED, 0, 0);
++        }
++    }
++    switch (touchsize->action) {
++        case ACTION_DOWN:
++//      case ACTION_POINTER_DOWN:
++            SDL_SendTouch(touchDeviceId, fingerId, window, SDL_TRUE, tempX, tempY, touchsize->p);
++            break;
++
++        case ACTION_MOVE:
++            SDL_SendTouchMotion(touchDeviceId, fingerId, window, tempX, tempY, touchsize->p);
++            break;
++
++        case ACTION_UP:
++            /* StardewHOS: 手指 down->up 间隔常 <1ms，SDL 合成的鼠标会在同一帧内 press+release；
++             * 游戏每 ~16ms 才轮询鼠标 → 永远看不到"按下"（真机证据：L=Pressed 从未出现，
++             * 表现为按钮点不动、只有拖拽/悬停生效）。把 up 推迟 90ms（约 5 帧）再补发。 */
++            g_shos_up_at = SDL_GetTicks() + 90;
++            g_shos_up_win = window;
++            g_shos_up_fid = fingerId;
++            g_shos_up_x = tempX;
++            g_shos_up_y = tempY;
++            g_shos_up_p = touchsize->p;
++            g_shos_up_pending = SDL_TRUE;
++            break;
++
++        default:
++            break;
++    }
++}
++
++/* 每帧由 PumpEvents 调用：到点后补发被推迟的手指抬起 */
++void OHOS_TouchFlushPending(void)
++{
++    if (!g_shos_up_pending) {
++        return;
++    }
++    if ((Sint32)(SDL_GetTicks() - g_shos_up_at) < 0) {
++        return;
++    }
++    g_shos_up_pending = SDL_FALSE;
++    {
++        const int touchDeviceId = 0;
++        SDL_SendTouch(touchDeviceId, g_shos_up_fid, g_shos_up_win, SDL_FALSE, g_shos_up_x, g_shos_up_y, g_shos_up_p);
++    }
++}
++
++#endif /* SDL_VIDEO_DRIVER_OHOS */
++
++/* vi: set ts=4 sw=4 expandtab: */
 diff --git a/src/video/ohos/SDL_ohoswindow.c b/src/video/ohos/SDL_ohoswindow.c
+index 3daad5c..cc0ed0d 100644
 --- a/src/video/ohos/SDL_ohoswindow.c
 +++ b/src/video/ohos/SDL_ohoswindow.c
-@@ -166,9 +166,8 @@
- 
- void OHOS_SetWindowSize(SDL_VideoDevice *thisDevice, SDL_Window *window)
- {
+@@ -1,305 +1,304 @@
+-/*
+- * Copyright (c) 2023 Huawei Device Co., Ltd.
+- * Licensed under the Apache License,Version 2.0 (the "License");
+- * you may not use this file except in compliance with the License.
+- * You may obtain a copy of the License at
+- *
+- * http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- */
+-
+-#include "../../SDL_internal.h"
+-#include "../../core/ohos/SDL_ohosplugin_c.h"
+-#include "SDL_log.h"
+-#include "SDL_timer.h"
+-
+-#include <ace/xcomponent/native_interface_xcomponent.h>
+-#include <locale.h>
+-#include <unistd.h>
+-
+-#define OHOS_EGL_ALPHA_SIZE_DEFAULT 8
+-#define OHOS_GETWINDOW_DELAY_TIME 2
+-#define TIMECONSTANT 3000
+-#define OHOS_WAIT_COUNT 700
+-#define OHOS_WAIT_TIME 10
+-
+-#ifdef SDL_VIDEO_DRIVER_OHOS
+-#if SDL_VIDEO_DRIVER_OHOS
+-#endif
+-
+-#include "napi/native_api.h"
+-#include "SDL_syswm.h"
+-#include "../SDL_sysvideo.h"
+-#include "../../events/SDL_keyboard_c.h"
+-#include "../../events/SDL_mouse_c.h"
+-#include "../../events/SDL_windowevents_c.h"
+-#include "../../core/ohos/SDL_ohos.h"
+-#include "../../core/ohos/SDL_ohosplugin_c.h"
+-
+-#include "SDL_ohosvideo.h"
+-#include "SDL_ohoswindow.h"
+-#include "SDL_hints.h"
+-#include <pthread.h>
+-
+-/* Currently only one window */
+-
+-int OHOS_CreateWindow(SDL_VideoDevice *thisDevice, SDL_Window * window)
+-{
+-    napi_ref parentWindowNode = NULL;
+-    napi_ref childWindowNode = NULL;
+-    WindowPosition *windowPosition = NULL;
+-    if (window->ohosHandle == NULL) {
+-        OHOS_GetRootNode(g_windowId, &parentWindowNode);
+-        if (parentWindowNode == NULL) {
+-            return -1;
+-        }
+-        windowPosition = (WindowPosition*)SDL_malloc(sizeof(WindowPosition));
+-        windowPosition->height = window->h;
+-        windowPosition->width = window->w;
+-        /* OHOS port: the child XComponent must overlay the whole parent node.
+-         * FNA requests a centered window (e.g. 800x720 at an offset) which
+-         * left the canvas stranded at an offset. Force origin. */
+-        windowPosition->x = 0;
+-        windowPosition->y = 0;
+-        OHOS_AddChildNode(parentWindowNode, &childWindowNode, windowPosition);
+-        SDL_free(windowPosition);
+-        if (childWindowNode == NULL) {
+-            return -1;
+-        }
+-    } else {
+-        parentWindowNode = window->ohosHandle;
+-    }
+-    OHOS_CreateWindowFrom(thisDevice, window, childWindowNode);
+-    return 0;
+-}
+-
+-void OHOS_SetWindowTitle(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    OHOS_NAPI_SetTitle(window->title);
+-}
+-
+-void OHOS_SetWindowFullscreen(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_VideoDisplay *display,
+-                              SDL_bool fullscreen)
+-{
+-    SDL_WindowData *data;
+-    SDL_LockMutex(g_ohosPageMutex);
+-
+-    /* If the window is being destroyed don't change visible state */
+-    if (!window->is_destroying) {
+-        OHOS_NAPI_SetWindowStyle(fullscreen);
+-    }
+-
+-    data = (SDL_WindowData *)window->driverdata;
+-
+-    if (!data || !data->native_window) {
+-        if (data && !data->native_window) {
+-            SDL_SetError("Missing native window");
+-        }
+-        goto endfunction;
+-    }
+-
+-endfunction:
+-
+-    SDL_UnlockMutex(g_ohosPageMutex);
+-}
+-
+-void OHOS_MinimizeWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-}
+-
+-void OHOS_DestroyWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    SDL_Log("Destroy window is Calling.");
+-    SDL_LockMutex(g_ohosPageMutex);
+-
+-    if (((window->flags & SDL_WINDOW_RECREATE) == 0) &&
+-        ((window->flags & SDL_WINDOW_FOREIGN_OHOS) == 0)) {
+-        OHOS_RemoveChildNode(window->ohosHandle);
+-    }
+-
+-    if (window->driverdata) {
+-        SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+-        if (data->egl_xcomponent != EGL_NO_SURFACE) {
+-            SDL_EGL_DestroySurface(thisDevice, data->egl_xcomponent);
+-        }
+-        data->egl_xcomponent = EGL_NO_SURFACE;
+-        SDL_free(window->driverdata);
+-        window->driverdata = NULL;
+-    }
+-
+-    SDL_UnlockMutex(g_ohosPageMutex);
+-
+-    if (((window->flags & SDL_WINDOW_RECREATE) == 0) &&
+-        ((window->flags & SDL_WINDOW_FOREIGN_OHOS) == 0)) {
+-        OHOS_ClearPluginData(window->xcompentId);
+-    }
+-}
+-
+-SDL_bool OHOS_GetWindowWMInfo(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_SysWMinfo *info)
+-{
+-    SDL_WindowData *data = (SDL_WindowData *) window->driverdata;
+-
+-    if (info->version.major == SDL_MAJOR_VERSION &&
+-        info->version.minor == SDL_MINOR_VERSION) {
+-        info->subsystem = SDL_SYSWM_OHOS;
+-        info->info.ohos.window = data->native_window;
+-        info->info.ohos.surface = data->egl_xcomponent;
+-        return SDL_TRUE;
+-    } else {
+-        SDL_SetError("Application not compiled with SDL %d.%d",
+-                     SDL_MAJOR_VERSION, SDL_MINOR_VERSION);
+-        return SDL_FALSE;
+-    }
+-}
+-
+-void OHOS_SetWindowResizable(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_bool resizable)
+-{
+-    if (resizable) {
+-        OHOS_NAPI_SetWindowResize(window->windowed.x, window->windowed.y, window->windowed.w, window->windowed.h);
+-    }
+-}
+-
+-void OHOS_SetWindowSize(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
 -    OHOS_ResizeNode(window->ohosHandle, window->w, window->h);
 -    /* OHOS port: keep the child node pinned to the parent origin — FNA's
 -     * centered-window position would otherwise leave the canvas offset. */
-+    /* OHOS: keep the XComponent full-screen; only the SDL logical window size changes. */
-+    (void) thisDevice;
-     OHOS_MoveNode(window->ohosHandle, 0, 0);
- }
- 
-@@ -213,10 +212,10 @@
- 
- static void OHOS_SetRealWindowPosition(SDL_Window *window, SDL_WindowData *windowData)
- {
-+    /* OHOS: the XComponent surface is full-screen, but SDL keeps the logical window size
-+     * requested by the app (game backbuffer size). FNA3D letterboxes onto the surface. */
-     window->x = windowData->x;
-     window->y = windowData->y;
+-    OHOS_MoveNode(window->ohosHandle, 0, 0);
+-}
+-
+-void OHOS_SetWindowPosition(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    /* OHOS port: fullscreen overlay semantics — always pinned at origin. */
+-    OHOS_MoveNode(window->ohosHandle, 0, 0);
+-}
+-
+-void OHOS_ShowWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    OHOS_SetNodeVisibility(window->ohosHandle, 0);
+-}
+-
+-void OHOS_HideWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    OHOS_SetNodeVisibility(window->ohosHandle, 1);
+-}
+-
+-static void OHOS_WaitGetNativeXcompent(const char *strID, pthread_t tid, OH_NativeXComponent **nativeXComponent)
+-{
+-    int cnt = OHOS_WAIT_COUNT;
+-    while (!OHOS_FindNativeXcomPoment(strID, nativeXComponent)) {
+-        if (cnt-- == 0) {
+-            break;
+-        }
+-        SDL_Delay(OHOS_WAIT_TIME);
+-    }
+-}
+-
+-static void OHOS_WaitGetNativeWindow(const char *strID, pthread_t tid, SDL_WindowData **windowData,
+-    OH_NativeXComponent *nativeXComponent)
+-{
+-    int cnt = OHOS_WAIT_COUNT;
+-    while (!OHOS_FindNativeWindow(nativeXComponent, windowData)) {
+-        if (cnt-- == 0) {
+-            break;
+-        }
+-        SDL_Delay(OHOS_WAIT_TIME);
+-    }
+-}
+-
+-static void OHOS_SetRealWindowPosition(SDL_Window *window, SDL_WindowData *windowData)
+-{
+-    window->x = windowData->x;
+-    window->y = windowData->y;
 -    window->w = windowData->width;
 -    window->h = windowData->height;
- }
- 
- int OHOS_CreateWindowFrom(SDL_VideoDevice *thisDevice, SDL_Window *window, const void *data)
+-}
+-
+-int OHOS_CreateWindowFrom(SDL_VideoDevice *thisDevice, SDL_Window *window, const void *data)
+-{
+-    char *strID = NULL;
+-    pthread_t tid;
+-    OH_NativeXComponent *nativeXComponent = NULL;
+-    SDL_WindowData *windowData = NULL;
+-    SDL_WindowData *sdlWindowData = NULL;
+-    if (data == NULL && window->ohosHandle == NULL)
+-        return -1;
+-    if (data != NULL && window->ohosHandle == NULL)
+-        window->ohosHandle = data;
+-    strID = OHOS_GetXComponentId(window->ohosHandle);
+-    window->xcompentId = strID;
+-
+-    tid = pthread_self();
+-    if ((window->flags & SDL_WINDOW_RECREATE) == 0) {
+-        OHOS_AddXcomPomentIdForThread(strID, tid);
+-        OHOS_WaitGetNativeXcompent(strID, tid, &nativeXComponent);
+-        OHOS_WaitGetNativeWindow(strID, tid, &windowData, nativeXComponent);
+-    } else {
+-        OHOS_FindNativeXcomPoment(strID, &nativeXComponent);
+-        OHOS_FindNativeWindow(nativeXComponent, &windowData);
+-    }
+-
+-    if (windowData == NULL)
+-        return -1;
+-	
+-    sdlWindowData = (SDL_WindowData *)SDL_malloc(sizeof(SDL_WindowData));
+-    SDL_LockMutex(g_ohosPageMutex);
+-    OHOS_SetRealWindowPosition(window, windowData);
+-    sdlWindowData->native_window = windowData->native_window;
+-    if (!sdlWindowData->native_window) {
+-        SDL_free(data);
+-        goto endfunction;
+-    }
+-
+-    if ((window->flags & SDL_WINDOW_OPENGL) != 0) {
+-        if (thisDevice->gl_config.alpha_size == 0) {
+-            thisDevice->gl_config.alpha_size = OHOS_EGL_ALPHA_SIZE_DEFAULT;
+-        }
+-        sdlWindowData->egl_xcomponent =
+-            (EGLSurface)SDL_EGL_CreateSurface(thisDevice, (NativeWindowType)windowData->native_window);
+-        windowData->egl_xcomponent = sdlWindowData->egl_xcomponent;
+-        if (sdlWindowData->egl_xcomponent == EGL_NO_SURFACE) {
+-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to create eglsurface");
+-            SDL_free(windowData);
+-            goto endfunction;
+-        }
+-    }
+-    window->driverdata = sdlWindowData;
+-    // StardewHOS: apply deferred focus (shell requested focus before the window existed)
+-    {
+-        extern SDL_bool g_shosPendingFocus;
+-        extern void SDL_SetKeyboardFocus(SDL_Window *window);
+-        extern void SDL_SetMouseFocus(SDL_Window *window);
+-        extern int SDL_SendWindowEvent(SDL_Window *window, Uint8 windowevent, int data1, int data2);
+-        if (g_shosPendingFocus) {
+-            SDL_SetKeyboardFocus(window);
+-            SDL_SetMouseFocus(window);
+-            /* MOUSE_FOCUS/INPUT_FOCUS 标志只由这两个窗口事件设置；MonoGame 用 0x400 判断能否读鼠标 */
+-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_ENTER, 0, 0);
+-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_FOCUS_GAINED, 0, 0);
+-            SDL_Log("[sdhos] applied deferred focus to window");
+-        }
+-    }
+-endfunction:
+-     SDL_UnlockMutex(g_ohosPageMutex);
+-     return 0;
+-}
+-
+-char *OHOS_GetWindowTitle(SDL_VideoDevice *thisDevice, SDL_Window *window)
+-{
+-    char *title = NULL;
+-    title = window->title;
+-    SDL_Log("sdlthread OHOS_GetWindowTitle");
+-    if (title) {
+-        return title;
+-    } else {
+-        return "Title is NULL";
+-    }
+-}
+-#endif /* SDL_VIDEO_DRIVER_OHOS */
+-
+-/* vi: set ts=4 sw=4 expandtab: */
++/*
++ * Copyright (c) 2023 Huawei Device Co., Ltd.
++ * Licensed under the Apache License,Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "../../SDL_internal.h"
++#include "../../core/ohos/SDL_ohosplugin_c.h"
++#include "SDL_log.h"
++#include "SDL_timer.h"
++
++#include <ace/xcomponent/native_interface_xcomponent.h>
++#include <locale.h>
++#include <unistd.h>
++
++#define OHOS_EGL_ALPHA_SIZE_DEFAULT 8
++#define OHOS_GETWINDOW_DELAY_TIME 2
++#define TIMECONSTANT 3000
++#define OHOS_WAIT_COUNT 700
++#define OHOS_WAIT_TIME 10
++
++#ifdef SDL_VIDEO_DRIVER_OHOS
++#if SDL_VIDEO_DRIVER_OHOS
++#endif
++
++#include "napi/native_api.h"
++#include "SDL_syswm.h"
++#include "../SDL_sysvideo.h"
++#include "../../events/SDL_keyboard_c.h"
++#include "../../events/SDL_mouse_c.h"
++#include "../../events/SDL_windowevents_c.h"
++#include "../../core/ohos/SDL_ohos.h"
++#include "../../core/ohos/SDL_ohosplugin_c.h"
++
++#include "SDL_ohosvideo.h"
++#include "SDL_ohoswindow.h"
++#include "SDL_hints.h"
++#include <pthread.h>
++
++/* Currently only one window */
++
++int OHOS_CreateWindow(SDL_VideoDevice *thisDevice, SDL_Window * window)
++{
++    napi_ref parentWindowNode = NULL;
++    napi_ref childWindowNode = NULL;
++    WindowPosition *windowPosition = NULL;
++    if (window->ohosHandle == NULL) {
++        OHOS_GetRootNode(g_windowId, &parentWindowNode);
++        if (parentWindowNode == NULL) {
++            return -1;
++        }
++        windowPosition = (WindowPosition*)SDL_malloc(sizeof(WindowPosition));
++        windowPosition->height = window->h;
++        windowPosition->width = window->w;
++        /* OHOS port: the child XComponent must overlay the whole parent node.
++         * FNA requests a centered window (e.g. 800x720 at an offset) which
++         * left the canvas stranded at an offset. Force origin. */
++        windowPosition->x = 0;
++        windowPosition->y = 0;
++        OHOS_AddChildNode(parentWindowNode, &childWindowNode, windowPosition);
++        SDL_free(windowPosition);
++        if (childWindowNode == NULL) {
++            return -1;
++        }
++    } else {
++        parentWindowNode = window->ohosHandle;
++    }
++    OHOS_CreateWindowFrom(thisDevice, window, childWindowNode);
++    return 0;
++}
++
++void OHOS_SetWindowTitle(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    OHOS_NAPI_SetTitle(window->title);
++}
++
++void OHOS_SetWindowFullscreen(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_VideoDisplay *display,
++                              SDL_bool fullscreen)
++{
++    SDL_WindowData *data;
++    SDL_LockMutex(g_ohosPageMutex);
++
++    /* If the window is being destroyed don't change visible state */
++    if (!window->is_destroying) {
++        OHOS_NAPI_SetWindowStyle(fullscreen);
++    }
++
++    data = (SDL_WindowData *)window->driverdata;
++
++    if (!data || !data->native_window) {
++        if (data && !data->native_window) {
++            SDL_SetError("Missing native window");
++        }
++        goto endfunction;
++    }
++
++endfunction:
++
++    SDL_UnlockMutex(g_ohosPageMutex);
++}
++
++void OHOS_MinimizeWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++}
++
++void OHOS_DestroyWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    SDL_Log("Destroy window is Calling.");
++    SDL_LockMutex(g_ohosPageMutex);
++
++    if (((window->flags & SDL_WINDOW_RECREATE) == 0) &&
++        ((window->flags & SDL_WINDOW_FOREIGN_OHOS) == 0)) {
++        OHOS_RemoveChildNode(window->ohosHandle);
++    }
++
++    if (window->driverdata) {
++        SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
++        if (data->egl_xcomponent != EGL_NO_SURFACE) {
++            SDL_EGL_DestroySurface(thisDevice, data->egl_xcomponent);
++        }
++        data->egl_xcomponent = EGL_NO_SURFACE;
++        SDL_free(window->driverdata);
++        window->driverdata = NULL;
++    }
++
++    SDL_UnlockMutex(g_ohosPageMutex);
++
++    if (((window->flags & SDL_WINDOW_RECREATE) == 0) &&
++        ((window->flags & SDL_WINDOW_FOREIGN_OHOS) == 0)) {
++        OHOS_ClearPluginData(window->xcompentId);
++    }
++}
++
++SDL_bool OHOS_GetWindowWMInfo(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_SysWMinfo *info)
++{
++    SDL_WindowData *data = (SDL_WindowData *) window->driverdata;
++
++    if (info->version.major == SDL_MAJOR_VERSION &&
++        info->version.minor == SDL_MINOR_VERSION) {
++        info->subsystem = SDL_SYSWM_OHOS;
++        info->info.ohos.window = data->native_window;
++        info->info.ohos.surface = data->egl_xcomponent;
++        return SDL_TRUE;
++    } else {
++        SDL_SetError("Application not compiled with SDL %d.%d",
++                     SDL_MAJOR_VERSION, SDL_MINOR_VERSION);
++        return SDL_FALSE;
++    }
++}
++
++void OHOS_SetWindowResizable(SDL_VideoDevice *thisDevice, SDL_Window *window, SDL_bool resizable)
++{
++    if (resizable) {
++        OHOS_NAPI_SetWindowResize(window->windowed.x, window->windowed.y, window->windowed.w, window->windowed.h);
++    }
++}
++
++void OHOS_SetWindowSize(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    /* OHOS: keep the XComponent full-screen; only the SDL logical window size changes. */
++    (void) thisDevice;
++    OHOS_MoveNode(window->ohosHandle, 0, 0);
++}
++
++void OHOS_SetWindowPosition(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    /* OHOS port: fullscreen overlay semantics — always pinned at origin. */
++    OHOS_MoveNode(window->ohosHandle, 0, 0);
++}
++
++void OHOS_ShowWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    OHOS_SetNodeVisibility(window->ohosHandle, 0);
++}
++
++void OHOS_HideWindow(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    OHOS_SetNodeVisibility(window->ohosHandle, 1);
++}
++
++static void OHOS_WaitGetNativeXcompent(const char *strID, pthread_t tid, OH_NativeXComponent **nativeXComponent)
++{
++    int cnt = OHOS_WAIT_COUNT;
++    while (!OHOS_FindNativeXcomPoment(strID, nativeXComponent)) {
++        if (cnt-- == 0) {
++            break;
++        }
++        SDL_Delay(OHOS_WAIT_TIME);
++    }
++}
++
++static void OHOS_WaitGetNativeWindow(const char *strID, pthread_t tid, SDL_WindowData **windowData,
++    OH_NativeXComponent *nativeXComponent)
++{
++    int cnt = OHOS_WAIT_COUNT;
++    while (!OHOS_FindNativeWindow(nativeXComponent, windowData)) {
++        if (cnt-- == 0) {
++            break;
++        }
++        SDL_Delay(OHOS_WAIT_TIME);
++    }
++}
++
++static void OHOS_SetRealWindowPosition(SDL_Window *window, SDL_WindowData *windowData)
++{
++    /* OHOS: the XComponent surface is full-screen, but SDL keeps the logical window size
++     * requested by the app (game backbuffer size). FNA3D letterboxes onto the surface. */
++    window->x = windowData->x;
++    window->y = windowData->y;
++}
++
++int OHOS_CreateWindowFrom(SDL_VideoDevice *thisDevice, SDL_Window *window, const void *data)
++{
++    char *strID = NULL;
++    pthread_t tid;
++    OH_NativeXComponent *nativeXComponent = NULL;
++    SDL_WindowData *windowData = NULL;
++    SDL_WindowData *sdlWindowData = NULL;
++    if (data == NULL && window->ohosHandle == NULL)
++        return -1;
++    if (data != NULL && window->ohosHandle == NULL)
++        window->ohosHandle = data;
++    strID = OHOS_GetXComponentId(window->ohosHandle);
++    window->xcompentId = strID;
++
++    tid = pthread_self();
++    if ((window->flags & SDL_WINDOW_RECREATE) == 0) {
++        OHOS_AddXcomPomentIdForThread(strID, tid);
++        OHOS_WaitGetNativeXcompent(strID, tid, &nativeXComponent);
++        OHOS_WaitGetNativeWindow(strID, tid, &windowData, nativeXComponent);
++    } else {
++        OHOS_FindNativeXcomPoment(strID, &nativeXComponent);
++        OHOS_FindNativeWindow(nativeXComponent, &windowData);
++    }
++
++    if (windowData == NULL)
++        return -1;
++	
++    sdlWindowData = (SDL_WindowData *)SDL_calloc(1, sizeof(SDL_WindowData));
++    SDL_LockMutex(g_ohosPageMutex);
++    OHOS_SetRealWindowPosition(window, windowData);
++    sdlWindowData->native_window = windowData->native_window;
++    if (!sdlWindowData->native_window) {
++        SDL_free(data);
++        goto endfunction;
++    }
++
++    if ((window->flags & SDL_WINDOW_OPENGL) != 0) {
++        if (thisDevice->gl_config.alpha_size == 0) {
++            thisDevice->gl_config.alpha_size = OHOS_EGL_ALPHA_SIZE_DEFAULT;
++        }
++        sdlWindowData->egl_xcomponent =
++            (EGLSurface)SDL_EGL_CreateSurface(thisDevice, (NativeWindowType)windowData->native_window);
++        windowData->egl_xcomponent = sdlWindowData->egl_xcomponent;
++        if (sdlWindowData->egl_xcomponent == EGL_NO_SURFACE) {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Failed to create eglsurface");
++            SDL_free(windowData);
++            goto endfunction;
++        }
++    }
++    window->driverdata = sdlWindowData;
++    // StardewHOS: apply deferred focus (shell requested focus before the window existed)
++    {
++        extern SDL_bool g_shosPendingFocus;
++        extern void SDL_SetKeyboardFocus(SDL_Window *window);
++        extern void SDL_SetMouseFocus(SDL_Window *window);
++        extern int SDL_SendWindowEvent(SDL_Window *window, Uint8 windowevent, int data1, int data2);
++        if (g_shosPendingFocus) {
++            SDL_SetKeyboardFocus(window);
++            SDL_SetMouseFocus(window);
++            /* MOUSE_FOCUS/INPUT_FOCUS 标志只由这两个窗口事件设置；MonoGame 用 0x400 判断能否读鼠标 */
++            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_ENTER, 0, 0);
++            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_FOCUS_GAINED, 0, 0);
++            SDL_Log("[sdhos] applied deferred focus to window");
++        }
++    }
++endfunction:
++     SDL_UnlockMutex(g_ohosPageMutex);
++     return 0;
++}
++
++char *OHOS_GetWindowTitle(SDL_VideoDevice *thisDevice, SDL_Window *window)
++{
++    char *title = NULL;
++    title = window->title;
++    SDL_Log("sdlthread OHOS_GetWindowTitle");
++    if (title) {
++        return title;
++    } else {
++        return "Title is NULL";
++    }
++}
++#endif /* SDL_VIDEO_DRIVER_OHOS */
++
++/* vi: set ts=4 sw=4 expandtab: */

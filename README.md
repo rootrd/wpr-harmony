@@ -42,7 +42,7 @@ hap/                  HarmonyOS 工程（ArkTS + NAPI C++，API 26）
 managed/Core/            WPR 托管层适配源码（netstandard2.0：WPR.Launcher / WPR / XnaCompabilityPatch / GamerServices / …）
 managed/fna-src-patched/ 修改过的 FNA 源文件（FNAPlatform.cs, SDL2_FNAPlatform.cs）
 patches/fna-ohos.patch   FNA 相对上游的补丁（方向接口 + TitleContainer 大小写不敏感查找 + netstandard2.0 工程）
-patches/sdl2-ohos.patch  SDL2 OHOS fork 相对基线的补丁（surface 尺寸导出、触控反变换、窗口保持全屏）
+patches/sdl2-ohos.patch  SDL2 OHOS fork 相对基线的补丁（surface 尺寸导出、触控反变换、窗口保持全屏、会话退出与资源释放）
 patches/fna3d-ohos.patch FNA3D 相对上游的补丁（aspect-fit 呈现、faux backbuffer 尺寸变化重建）
 native/host/             libwprhost.so 宿主（Mono 嵌入 + SDL 线程 + WMA 预转换 + stdout 日志 tee）
 native/build-mono-ohos.sh     Mono 6.12 OHOS 交叉编译脚本
@@ -63,7 +63,7 @@ docs/screenshots/        真机截图
 | `libmono-native.so` | corefx `System.Native` 的 OHOS 构建 |
 | `libtheorafile.so` / `libz.so` | 音频解码 / zlib |
 | `libwprconv.so` | 极简 FFmpeg 6.1.1（asf demuxer + wmav1/2/wmapro decoder + vorbis encoder + ogg muxer）静态链接 |
-| `libwprhost.so` | `native/host/wpr_host.cpp` 构建 |
+| `libwprhost.so` | `native/host/wpr_host.cpp` 构建（常驻 Mono 根域 + 每局独立子 AppDomain、stdout/stderr tee、链式崩溃信号处理） |
 | `libentry.so` | 应用 NAPI 模块（由 HAP 构建生成） |
 
 ## 构建 HAP
@@ -103,7 +103,7 @@ docs/screenshots/        真机截图
 - FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。
 - Mono：`native/build-mono-ohos.sh`（Mono 6.12 源码 + syroot；注意 OHOS musl 加载器要求库同时带 `DT_GNU_HASH` 与 `DT_HASH`，链接需 `-Wl,-z,max-page-size=4096`，SONAME 需为 `libmonosgen-2.0.so` 而不是 `.so.1`）。
 - FNA：在 `managed/fna-src-patched/` 的基础上应用 `patches/fna-ohos.patch`（或直接取上游 FNA 源码打补丁），`dotnet build FNA.Core.csproj -c Release`（netstandard2.0）。
-- SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建。
+- SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建（`patch -p1 < sdl2-ohos.patch`）。补丁额外实现非阻塞 `nativeRequestQuit`/`nativeRunningThreads`/`nativeReleaseSession` 会话收尾协议、常驻宿主库句柄（避免每局 `dlclose` 使根域与回调失效）以及 surface/插件内存正确释放。
 - WPR 托管层：`dotnet build managed/Core/WPR.Launcher/WPR.Launcher.csproj -c Release`（netstandard2.0）。
 
 ### 运行时负载来源

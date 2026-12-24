@@ -64,3 +64,4 @@ export function startWmaConvert(installDir: string, progressPath: string): strin
 export function cancelWmaConvert(): string;
 export function getWmaConvertState(): string;
 export function countPendingWma(installDir: string): string;
+export function sessionMetrics(): string;

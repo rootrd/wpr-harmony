@@ -121,11 +121,16 @@ export class ViewNodeController extends NodeController {
   }
 
   delete() {
-    for (let i = 0; i < this.params.node_list.length; i++) {
-      this.params.node_list[i].delete();
+    if (this.params.node_list != undefined) {
+      for (let i = 0; i < this.params.node_list.length; i++) {
+        this.params.node_list[i].delete();
+      }
+      this.params.node_list = [];
     }
-    this.builderNode?.build(this.wrapBuilder, new NodeParams)
-    this.builderNode = null;
+    if (this.builderNode != null) {
+      this.builderNode.dispose();
+      this.builderNode = null;
+    }
   }
 
   update() {

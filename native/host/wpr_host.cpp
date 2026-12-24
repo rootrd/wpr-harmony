@@ -15,8 +15,11 @@
 #include <mono/metadata/debug-helpers.h>
 #include <mono/utils/mono-logger.h>
 #include <mono/metadata/exception.h>
+#include <mono/metadata/appdomain.h>
+#include <mono/metadata/mono-gc.h>
 #include <mono/metadata/object.h>
 #include <mono/metadata/class.h>
+#include <mono/metadata/threads.h>
 #include <cstdio>
 #include <unistd.h>
 #include <fcntl.h>
@@ -221,9 +224,47 @@ static void CrashReraiseDefault(int sig) {
   _exit(128 + sig);
 }
 
+static struct sigaction gPrevSigs[6];
+static volatile bool gPrevSigsValid[6];
+
+static int CrashSigIndex(int sig) {
+  switch (sig) {
+    case SIGSEGV: return 0;
+    case SIGBUS: return 1;
+    case SIGABRT: return 2;
+    case SIGILL: return 3;
+    case SIGFPE: return 4;
+    case SIGTRAP: return 5;
+    default: return 0;
+  }
+}
+
+static bool PrevHandlerIsDefault(const struct sigaction &sa) {
+  if (sa.sa_flags & SA_SIGINFO) {
+    return (sa.sa_sigaction == nullptr || reinterpret_cast<void *>(sa.sa_sigaction) == reinterpret_cast<void *>(SIG_DFL) ||
+            reinterpret_cast<void *>(sa.sa_sigaction) == reinterpret_cast<void *>(SIG_IGN));
+  }
+  return (sa.sa_handler == SIG_DFL || sa.sa_handler == SIG_IGN);
+}
+
 static void CrashSignalHandler(int sig, siginfo_t *info, void *uctx) {
+  int idx = CrashSigIndex(sig);
   if (gInCrashHandler) {
     CrashReraiseDefault(sig);
+  }
+  // Chain first: Mono's JIT relies on SIGSEGV / SIGTRAP for implicit null checks and
+  // soft breakpoints. If the previously installed handler (e.g. Mono) handles the
+  // signal and returns, simply return with its updated ucontext so execution resumes.
+  if (gPrevSigsValid[idx] && !PrevHandlerIsDefault(gPrevSigs[idx])) {
+    struct sigaction prev = gPrevSigs[idx];
+    gInCrashHandler = 1;
+    if (prev.sa_flags & SA_SIGINFO) {
+      prev.sa_sigaction(sig, info, uctx);
+    } else if (prev.sa_handler) {
+      prev.sa_handler(sig);
+    }
+    gInCrashHandler = 0;
+    return;
   }
   gInCrashHandler = 1;
 
@@ -289,7 +330,7 @@ static void InstallCrashHandlers(const std::string &dataRoot) {
   memcpy(gCrashDataRoot, dataRoot.data(), n);
   gCrashDataRoot[n] = 0;
 
-  static uint8_t altStack[64 * 1024];
+  static __thread uint8_t altStack[64 * 1024];
   stack_t ss;
   memset(&ss, 0, sizeof(ss));
   ss.ss_sp = altStack;
@@ -297,13 +338,29 @@ static void InstallCrashHandlers(const std::string &dataRoot) {
   ss.ss_flags = 0;
   sigaltstack(&ss, nullptr);
 
-  struct sigaction sa;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_sigaction = CrashSignalHandler;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-  sigemptyset(&sa.sa_mask);
   const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP };
-  for (int s : sigs) sigaction(s, &sa, nullptr);
+  for (int s : sigs) {
+    struct sigaction cur;
+    memset(&cur, 0, sizeof(cur));
+    sigaction(s, nullptr, &cur);
+    int idx = CrashSigIndex(s);
+    // Record the underlying handler (Mono's after JIT init); never self-chain.
+    if (cur.sa_flags & SA_SIGINFO) {
+      if (cur.sa_sigaction != CrashSignalHandler) {
+        gPrevSigs[idx] = cur;
+        gPrevSigsValid[idx] = true;
+      }
+    } else if (cur.sa_handler != reinterpret_cast<decltype(cur.sa_handler)>(CrashSignalHandler)) {
+      gPrevSigs[idx] = cur;
+      gPrevSigsValid[idx] = true;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = CrashSignalHandler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(s, &sa, nullptr);
+  }
 }
 
 // Regular-context append used by managed exception paths (not the signal handler).
@@ -604,6 +661,104 @@ static void ConvertWmaInDir(const std::string &dir, const std::string &dataRoot)
   OH_LOG_INFO(LOG_APP, "WprAudio: launch conversion done ok=%{public}d failed=%{public}d", sh.ok, sh.failed);
 }
 
+struct StdioTeeGuard {
+  int savedOut = -1;
+  int savedErr = -1;
+  bool active = false;
+  std::thread worker;
+
+  void Start(const std::string &dataRoot) {
+    std::string logPath = dataRoot + "/game.log";
+    int fds[2];
+    if (pipe(fds) != 0) {
+      OH_LOG_ERROR(LOG_APP, "WprGame: pipe() failed for stdio tee");
+      return;
+    }
+    savedOut = dup(1);
+    savedErr = dup(2);
+    dup2(fds[1], 1);
+    dup2(fds[1], 2);
+    close(fds[1]);
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    active = true;
+    int rfd = fds[0];
+    worker = std::thread([rfd, logPath]() {
+      FILE *lf = fopen(logPath.c_str(), "wb");
+      char buf[1024];
+      ssize_t n;
+      while ((n = read(rfd, buf, sizeof(buf))) > 0) {
+        if (lf) { fwrite(buf, 1, (size_t)n, lf); fflush(lf); }
+        buf[n] = 0;
+        char *line = buf;
+        while (*line) {
+          char *nl = strchr(line, '\n');
+          if (nl) *nl = 0;
+          if (*line) OH_LOG_INFO(LOG_APP, "[out] %{public}s", line);
+          if (!nl) break;
+          line = nl + 1;
+        }
+      }
+      close(rfd);
+      if (lf) fclose(lf);
+    });
+    OH_LOG_INFO(LOG_APP, "WprGame: stdout/stderr tee -> %{public}s", logPath.c_str());
+  }
+
+  ~StdioTeeGuard() {
+    if (!active) return;
+    fflush(stdout);
+    fflush(stderr);
+    if (savedOut >= 0) { dup2(savedOut, 1); close(savedOut); savedOut = -1; }
+    if (savedErr >= 0) { dup2(savedErr, 2); close(savedErr); savedErr = -1; }
+    if (worker.joinable()) worker.join();
+    active = false;
+  }
+};
+
+// A4: keep one process-wide Mono root runtime (never mono_jit_cleanup the root between
+// sessions -- Mono cannot cleanly re-init after root cleanup and background threads
+// still executing JIT pages crash when domain pages are unmapped). Each game session
+// runs in its own child AppDomain which is synchronously unloaded on exit.
+static MonoDomain *EnsureWprMonoRoot(const std::string &runtimeDir) {
+  static MonoDomain *root = nullptr;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  if (root) return root;
+  static void *monoPin = dlopen("libmonosgen-2.0.so", RTLD_NOW | RTLD_GLOBAL);
+  (void)monoPin;
+  mono_trace_set_print_handler(MonoPrintCb);
+  mono_trace_set_printerr_handler(MonoPrintCb);
+  mono_config_parse(nullptr);
+  std::string asmPath = runtimeDir + ":" + runtimeDir + "/Facades";
+  mono_set_assemblies_path(asmPath.c_str());
+  mono_dllmap_insert(nullptr, "SDL2", nullptr, "libSDL2.so", nullptr);
+  mono_dllmap_insert(nullptr, "FAudio", nullptr, "libFAudio.so", nullptr);
+  mono_dllmap_insert(nullptr, "FNA3D", nullptr, "libFNA3D.so", nullptr);
+  mono_dllmap_insert(nullptr, "libtheorafile", nullptr, "libtheorafile.so", nullptr);
+  mono_dllmap_insert(nullptr, "theorafile", nullptr, "libtheorafile.so", nullptr);
+  mono_dllmap_insert(nullptr, "System.Native", nullptr, "libmono-native.so", nullptr);
+  mono_dllmap_insert(nullptr, "System.Net.Security.Native", nullptr, "libmono-native.so", nullptr);
+  mono_dllmap_insert(nullptr, "System.Security.Cryptography.Native.OpenSsl", nullptr, "libmono-native.so", nullptr);
+  root = mono_jit_init_version("WPR", "v4.0.30319");
+  if (root) {
+    mono_install_unhandled_exception_hook(MonoUnhandledExceptionHook, nullptr);
+    OH_LOG_INFO(LOG_APP, "WprGame: Mono root domain initialized once for process");
+  }
+  return root;
+}
+
+static void UnloadSessionDomain(MonoDomain *session, MonoDomain *root) {
+  if (!session) return;
+  if (root) mono_domain_set(root, 1);
+  MonoObject *uexc = nullptr;
+  mono_domain_try_unload(session, &uexc);
+  if (uexc) {
+    OH_LOG_ERROR(LOG_APP, "WprGame: domain unload reported exception");
+  }
+  mono_gc_collect(mono_gc_max_generation());
+}
+
 static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string &cfg) {
   RequestOhosJit();
   InstallCrashHandlers(dataRoot);
@@ -640,57 +795,15 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   mono_trace_set_print_handler(MonoPrintCb);
   mono_trace_set_printerr_handler(MonoPrintCb);
 
-  // Mono's Console.Out writes directly to fd 1/2, which OHOS does not forward to hilog.
-  // Pipe stdout/stderr through a tee thread: append to <dataRoot>/game.log and echo to hilog.
-  {
-    std::string logPath = dataRoot + "/game.log";
-    int fds[2];
-    if (pipe(fds) == 0) {
-      dup2(fds[1], 1);
-      dup2(fds[1], 2);
-      close(fds[1]);
-      setvbuf(stdout, nullptr, _IONBF, 0);
-      setvbuf(stderr, nullptr, _IONBF, 0);
-      int rfd = fds[0];
-      std::thread([rfd, logPath]() {
-        FILE *lf = fopen(logPath.c_str(), "wb");
-        char buf[512];
-        ssize_t n;
-        while ((n = read(rfd, buf, sizeof(buf) - 1)) > 0) {
-          if (lf) { fwrite(buf, 1, (size_t)n, lf); fflush(lf); }
-          buf[n] = 0;
-          char *line = buf;
-          while (*line) {
-            char *nl = strchr(line, '\n');
-            if (nl) *nl = 0;
-            if (*line) OH_LOG_INFO(LOG_APP, "[out] %{public}s", line);
-            if (!nl) break;
-            line = nl + 1;
-          }
-        }
-        if (lf) fclose(lf);
-      }).detach();
-      OH_LOG_INFO(LOG_APP, "WprGame: stdout/stderr tee -> %{public}s", logPath.c_str());
-    } else {
-      OH_LOG_ERROR(LOG_APP, "WprGame: pipe() failed for stdio tee");
-    }
-  }
+  // Stdio tee with deterministic teardown: restoring fd 1/2 closes the pipe write
+  // ends, joining the tee thread drains game.log and closes rfd, leaving no lingering
+  // threads/fds or pointers into host code after the session exits (A4).
+  StdioTeeGuard teeGuard;
+  teeGuard.Start(dataRoot);
   // WMA music -> OGG Vorbis (in place) before the game starts; skipped once already OggS.
   ConvertWmaInDir(installDir, dataRoot);
 
   setenv("MONO_PATH", runtimeDir.c_str(), 1);
-  mono_config_parse(nullptr);
-  std::string asmPath = runtimeDir + ":" + runtimeDir + "/Facades";
-  mono_set_assemblies_path(asmPath.c_str());
-  mono_dllmap_insert(nullptr, "SDL2", nullptr, "libSDL2.so", nullptr);
-  mono_dllmap_insert(nullptr, "FAudio", nullptr, "libFAudio.so", nullptr);
-  mono_dllmap_insert(nullptr, "FNA3D", nullptr, "libFNA3D.so", nullptr);
-  mono_dllmap_insert(nullptr, "libtheorafile", nullptr, "libtheorafile.so", nullptr);
-  mono_dllmap_insert(nullptr, "theorafile", nullptr, "libtheorafile.so", nullptr);
-  mono_dllmap_insert(nullptr, "System.Native", nullptr, "libmono-native.so", nullptr);
-  mono_dllmap_insert(nullptr, "System.Net.Security.Native", nullptr, "libmono-native.so", nullptr);
-  mono_dllmap_insert(nullptr, "System.Security.Cryptography.Native.OpenSsl", nullptr, "libmono-native.so", nullptr);
-
   void *sdl = dlopen("libSDL2.so", RTLD_NOW | RTLD_GLOBAL);
   if (!sdl) {
     OH_LOG_ERROR(LOG_APP, "WprGame: dlopen(libSDL2.so) failed: %{public}s", dlerror());
@@ -698,18 +811,32 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
     OH_LOG_INFO(LOG_APP, "WprGame: libSDL2.so ready");
   }
 
-  MonoDomain *domain = mono_jit_init_version("WPR", "v4.0.30319");
-  if (!domain) {
+  MonoDomain *rootDomain = EnsureWprMonoRoot(runtimeDir);
+  if (!rootDomain) {
     OH_LOG_ERROR(LOG_APP, "WprGame: mono_jit_init_version failed");
     WriteStatusFile(dataRoot, "ERROR:E_RUNTIME_INIT:Mono 运行时初始化失败");
     return -22;
   }
-  mono_install_unhandled_exception_hook(MonoUnhandledExceptionHook, nullptr);
+  // Install (or refresh) A5 signal handlers AFTER Mono runtime init so we chain to
+  // Mono's own SIGSEGV/SIGTRAP handlers rather than clobbering them on later sessions.
+  InstallCrashHandlers(dataRoot);
+  struct MonoSessionThreadGuard {
+    ~MonoSessionThreadGuard() { mono_thread_detach_if_exiting(); }
+  } detachGuard;
+  // Every SDL game session runs on a fresh native thread: attach it to Mono before
+  // calling any domain API (mono_domain_create_appdomain asserts if TLS info missing).
+  mono_thread_attach(rootDomain);
+  MonoDomain *domain = mono_domain_create_appdomain(const_cast<char *>("WPRGameSession"), nullptr);
+  if (!domain) {
+    WriteStatusFile(dataRoot, "ERROR:E_RUNTIME_INIT:无法创建游戏运行域");
+    return -22;
+  }
+  mono_domain_set(domain, 1);
   std::string launcher = runtimeDir + "/WPR.Launcher.dll";
   MonoAssembly *assembly = mono_domain_assembly_open(domain, launcher.c_str());
   if (!assembly) {
     OH_LOG_ERROR(LOG_APP, "WprGame: cannot open %{public}s", launcher.c_str());
-    mono_jit_cleanup(domain);
+    UnloadSessionDomain(domain, rootDomain);
     WriteStatusFile(dataRoot, "ERROR:E_LAUNCHER_MISSING:缺少 WPR.Launcher.dll，请重新安装应用");
     return -23;
   }
@@ -719,7 +846,7 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   mono_method_desc_free(desc);
   if (!method) {
     OH_LOG_ERROR(LOG_APP, "WprGame: WPR.Launcher.Program:Main not found");
-    mono_jit_cleanup(domain);
+    UnloadSessionDomain(domain, rootDomain);
     WriteStatusFile(dataRoot, "ERROR:E_LAUNCHER_MISSING:启动入口方法缺失（WPR.Launcher.dll 版本不匹配）");
     return -24;
   }
@@ -728,7 +855,7 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
   MonoString *arg2 = mono_string_new(domain, runtimeDir.c_str());
   void *args[3] = {arg0, arg1, arg2};
   MonoObject *exception = nullptr;
-  OH_LOG_INFO(LOG_APP, "WprGame: invoking managed launcher (JIT)");
+  OH_LOG_INFO(LOG_APP, "WprGame: invoking managed launcher (JIT) in session domain %p", (void *)domain);
   MonoObject *result = mono_runtime_invoke(method, nullptr, args, &exception);
   if (exception) {
     std::string text = MonoExceptionToString(exception);
@@ -736,20 +863,20 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
     std::string first = FirstLine(text, 400);
     OH_LOG_ERROR(LOG_APP, "WprGame: managed exception [%{public}s]: %{public}s", code, first.c_str());
     std::string body = "managed exception during launch (code " + std::string(code) + "):\n" + text + "\n";
+    mono_domain_set(rootDomain, 1);
     AppendCrashLog("managed exception during launch", body);
-    mono_jit_cleanup(domain);
+    UnloadSessionDomain(domain, rootDomain);
     WriteStatusFile(dataRoot, std::string("ERROR:") + code + ":" + first);
     return -25;
   }
   int code = result ? *(reinterpret_cast<int *>(mono_object_unbox(result))) : 0;
-  OH_LOG_INFO(LOG_APP, "WprGame: managed launcher returned %{public}d", code);
-  mono_jit_cleanup(domain);
-  if (code != 0) {
-    // Managed side already reports specific ERROR:... reasons; keep it if present.
-    std::string cur = ReadTextFile(dataRoot + "/runtime_status.txt");
-    if (cur.find("ERROR:") != 0) {
-      WriteStatusFile(dataRoot, "ERROR:E_GAME_EXCEPTION:游戏异常退出（错误码 " + std::to_string(code) + "）");
-    }
+  OH_LOG_INFO(LOG_APP, "WprGame: managed launcher returned %{public}d, unloading session domain", code);
+  UnloadSessionDomain(domain, rootDomain);
+  // Managed side already reports specific ERROR:... reasons; keep it if present.
+  std::string cur = ReadTextFile(dataRoot + "/runtime_status.txt");
+  if (cur.find("ERROR:") != 0) {
+    if (code == 0) WriteStatusFile(dataRoot, "EXITED");
+    else WriteStatusFile(dataRoot, "ERROR:E_GAME_EXCEPTION:游戏异常退出（错误码 " + std::to_string(code) + "）");
   }
   return code;
 }

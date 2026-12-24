@@ -45,6 +45,18 @@ export function nativeSendQuit() {
   sdl.nativeSendQuit()
 }
 
+export function nativeRequestQuit() {
+  sdl.nativeRequestQuit()
+}
+
+export function nativeRunningThreads(): number {
+  return sdl.nativeRunningThreads()
+}
+
+export function nativeReleaseSession(): boolean {
+  return sdl.nativeReleaseSession()
+}
+
 export function onNativeResize() {
   sdl.onNativeResize()
 }

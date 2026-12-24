@@ -73,6 +73,13 @@ export interface LaunchResult {
   runtime?: RuntimeReport;
 }
 
+export interface SessionMetrics {
+  pssKb: number;
+  rssKb: number;
+  threads: number;
+  fds: number;
+}
+
 export interface WmaConvertErrorItem {
   file: string;
   code: number;
@@ -202,6 +209,10 @@ export class WprCore {
 
   static runtimeStatusPath(): string {
     return WprCore.dataDir() + '/runtime_status.txt';
+  }
+
+  static sessionMetrics(): SessionMetrics {
+    return JSON.parse(wprCore.sessionMetrics()) as SessionMetrics;
   }
 
   static wmaProgressPath(): string {

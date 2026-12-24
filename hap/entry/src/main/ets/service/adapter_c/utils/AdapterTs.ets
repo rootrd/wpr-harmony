@@ -28,6 +28,14 @@ export function getNodeByWindowId(windowId: number): ViewNodeController | undefi
   return nodeMap.get(windowId);
 }
 
+export function removeRootNode(windowId: number): void {
+  const controller = nodeMap.get(windowId);
+  if (controller) {
+    controller.delete();
+    nodeMap.delete(windowId);
+  }
+}
+
 /**
  * Instantiate rootNodeController and add it to the rootNodeControllerList
  * @param rootNodeController root node

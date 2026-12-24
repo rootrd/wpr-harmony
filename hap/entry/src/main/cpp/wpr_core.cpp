@@ -1019,6 +1019,42 @@ static napi_value LaunchApp(napi_env env, napi_callback_info info) {
                          ",\"code\":\"LAUNCHED\",\"exitCode\":" + std::to_string(ret) + "}");
 }
 
+static napi_value SessionMetrics(napi_env env, napi_callback_info info) {
+  (void)info;
+  long pssKb = 0, rssKb = 0, threads = 0, fds = 0;
+  FILE *f = fopen("/proc/self/smaps_rollup", "r");
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+      if (strncmp(line, "Pss:", 4) == 0) pssKb = atol(line + 4);
+      else if (strncmp(line, "Rss:", 4) == 0) rssKb = atol(line + 4);
+    }
+    fclose(f);
+  }
+  f = fopen("/proc/self/status", "r");
+  if (f) {
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+      if (strncmp(line, "Threads:", 8) == 0) threads = atol(line + 8);
+      else if (strncmp(line, "VmRSS:", 6) == 0) rssKb = atol(line + 6);
+    }
+    fclose(f);
+  }
+  DIR *d = opendir("/proc/self/fd");
+  if (d) {
+    int selfFd = dirfd(d);
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+      if (e->d_name[0] == '.') continue;
+      if (atoi(e->d_name) != selfFd) fds++;
+    }
+    closedir(d);
+  }
+  std::string json = "{\"pssKb\":" + std::to_string(pssKb) + ",\"rssKb\":" + std::to_string(rssKb) +
+      ",\"threads\":" + std::to_string(threads) + ",\"fds\":" + std::to_string(fds) + "}";
+  return ReturnJson(env, json);
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
   struct FnDef { const char *name; napi_callback fn; };
   static const FnDef defs[] = {
@@ -1033,6 +1069,7 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"cancelWmaConvert", CancelWmaConvert},
       {"getWmaConvertState", GetWmaConvertState},
       {"countPendingWma", CountPendingWma},
+      {"sessionMetrics", SessionMetrics},
   };
   for (const auto &d : defs) {
     napi_value func;

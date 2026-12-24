@@ -8,10 +8,10 @@ import fileIo from '@ohos.file.fs';
 import image from '@ohos.multimedia.image';
 import window from '@ohos.window';
 import { UIContext } from '@ohos.arkui.UIContext';
-import { addRootNode } from '../service/adapter_c/utils/AdapterTs';
+import { addRootNode, removeRootNode } from '../service/adapter_c/utils/AdapterTs';
 import { NodeParams, NodeType, ViewNodeController } from '../service/adapter_c/common/Node';
 import { XComponentModel } from '../service/adapter_c/common/ComponentModel';
-import { notifySdlAboutToAppear } from '../service/SdlModule';
+import { notifySdlAboutToAppear, requestSdlQuit, sdlRunningThreads, releaseSdlSession } from '../service/SdlModule';
 import { RuntimeUnpacker } from '../service/RuntimeUnpacker';
 
 interface NotifPayload {
@@ -57,6 +57,10 @@ struct Index {
   @State private wmaBanner: string = '';
   @State private wmaCancelable: boolean = false;
   @State private launchMusicText: string = '';
+  @State private sessionPhase: string = 'idle'; // idle | starting | running | stopping
+  private activeProductId: string = '';
+  private releaseInProgress: boolean = false;
+  private stopDeadline: number = 0;
   private wmaTimer: number = -1;
   private idlePreTimer: number = -1;
   private wmaCancelledByUser: boolean = false;
@@ -324,6 +328,10 @@ struct Index {
   }
 
   private uninstall(app: InstalledApp): void {
+    if (this.sessionPhase !== 'idle' || this.sdlActive || this.safeRunningThreads() > 0) {
+      this.message = '游戏正在运行或启动中，不能卸载（请先退出游戏）';
+      return;
+    }
     WprCore.removeRecursive(app.installDir);
     const next = this.apps.filter((a: InstalledApp) => a.productId !== app.productId);
     this.apps = next;
@@ -360,12 +368,16 @@ struct Index {
         src = image.createImageSource(file.fd);
         const opts: image.DecodingOptions = { desiredSize: { width: 128, height: 128 } };
         const pm = src.createPixelMapSync(opts);
+        const old = this.iconMap.get(app.productId);
         const next = new Map<string, image.PixelMap>();
         this.iconMap.forEach((v: image.PixelMap, k: string) => {
           if (k !== app.productId) next.set(k, v);
         });
         next.set(app.productId, pm);
         this.iconMap = next;
+        if (old != null && old !== pm) {
+          try { old.release(); } catch (e) {}
+        }
       } finally {
         if (src != null) {
           src.release();
@@ -437,8 +449,20 @@ struct Index {
   }
 
   private pollGame(): void {
-    if (!this.sdlActive) return;
+    if (this.sessionPhase === 'idle' && !this.sdlActive) return;
     const status = this.readTextFile(WprCore.runtimeStatusPath()).trim();
+    const threads = this.safeRunningThreads();
+    if (this.sessionPhase === 'stopping') {
+      if (threads === 0) {
+        this.finishSessionRelease('游戏已退出');
+        return;
+      }
+      if (this.stopDeadline > 0 && Date.now() > this.stopDeadline) {
+        this.stopDeadline = Date.now() + 30000;
+        this.message = '游戏退出较慢，正在等待后台线程清理…';
+      }
+      return;
+    }
     if (status.startsWith('ERROR:')) {
       const err = WprCore.parseStatusError(status);
       this.handleGameExit();
@@ -452,10 +476,12 @@ struct Index {
       };
       return;
     }
-    if (status.startsWith('EXITED')) {
-      this.handleGameExit();
-      this.message = '游戏已退出';
+    if (status.startsWith('EXITED') || (threads === 0 && status.length > 0)) {
+      this.finishSessionRelease('游戏已退出');
       return;
+    }
+    if (this.sessionPhase === 'starting' && (status.startsWith('STARTING') || status.startsWith('RUNNING'))) {
+      this.sessionPhase = 'running';
     }
     const mp = WprCore.readWmaConvertProgress();
     if (mp && mp.mode === 'launch') {
@@ -513,6 +539,46 @@ struct Index {
     }, 3600);
   }
 
+  private safeRunningThreads(): number {
+    try {
+      return sdlRunningThreads();
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  // A4: unified exit protocol. Never touches SDL/Mono state on ArkUI beyond a
+  // non-blocking SDL_QUIT; waits for game thread to finish + SDL_Quit, then joins
+  // handles and releases tsfn/ref once, and finally unmounts XComponent.
+  private stopGameSession(): void {
+    if (this.sessionPhase === 'idle' || this.sessionPhase === 'stopping') return;
+    this.sessionPhase = 'stopping';
+    this.stopDeadline = Date.now() + 15000;
+    try {
+      requestSdlQuit();
+    } catch (err) {
+      this.message = '发送退出请求异常';
+    }
+  }
+
+  private finishSessionRelease(msg: string): void {
+    if (this.safeRunningThreads() > 0) {
+      this.sessionPhase = 'stopping';
+      return;
+    }
+    if (!this.releaseInProgress) {
+      this.releaseInProgress = true;
+      try {
+        releaseSdlSession();
+      } catch (err) {
+        // ignore
+      }
+      this.releaseInProgress = false;
+    }
+    this.handleGameExit();
+    if (msg.length > 0) this.message = msg;
+  }
+
   private handleGameExit(): void {
     this.stopGamePolling();
     if (this.achTimer >= 0) {
@@ -522,7 +588,11 @@ struct Index {
     this.achToast = null;
     this.achQueue = [];
     this.sdlActive = false;
+    removeRootNode(this.sdlWindowId);
     this.rootNodeController = null;
+    this.sessionPhase = 'idle';
+    this.activeProductId = '';
+    this.stopDeadline = 0;
     this.launchMusicText = '';
     this.refreshRuntime();
     this.scheduleIdlePreconvert(2500);
@@ -556,8 +626,8 @@ struct Index {
   }
 
   private launch(app: InstalledApp): void {
-    if (this.sdlActive) {
-      this.message = '游戏正在运行，请先退出游戏';
+    if (this.sessionPhase !== 'idle' || this.sdlActive || this.safeRunningThreads() > 0) {
+      this.message = '游戏正在启动、运行或收尾中，请先退出当前游戏';
       return;
     }
     if (this.installing) {
@@ -626,9 +696,15 @@ struct Index {
       this.launchMusicText = '';
       WprCore.writeLaunchConfig(app, asmFile);
       this.showLaunchInfo = null;
+      this.sessionPhase = 'starting';
+      this.activeProductId = app.productId;
       this.resetLaunchState();
       this.message = '正在启动 ' + app.title + ' ...';
-      if (!this.startSdlSession('wpr_sdl_main')) return;
+      if (!this.startSdlSession('wpr_sdl_main')) {
+        this.sessionPhase = 'idle';
+        this.activeProductId = '';
+        return;
+      }
       this.startGamePolling();
     } catch (err) {
       this.message = '启动异常: ' + String(err);
@@ -682,13 +758,14 @@ struct Index {
       Button('启动')
         .fontSize(14)
         .height(36)
-        .enabled(this.rtUnpackState === 'ready')
-        .backgroundColor(this.rtUnpackState === 'ready' ? '#2F6FED' : '#3B4A63')
+        .enabled(this.rtUnpackState === 'ready' && this.sessionPhase === 'idle')
+        .backgroundColor(this.rtUnpackState === 'ready' && this.sessionPhase === 'idle' ? '#2F6FED' : '#3B4A63')
         .onClick(() => this.launch(app))
       Button('卸载')
         .fontSize(13)
         .height(36)
-        .backgroundColor('#3A2630')
+        .enabled(this.sessionPhase === 'idle' && !this.sdlActive)
+        .backgroundColor(this.sessionPhase === 'idle' && !this.sdlActive ? '#3A2630' : '#242A36')
         .fontColor('#F0A0AE')
         .margin({ left: 8 })
         .onClick(() => this.uninstall(app))

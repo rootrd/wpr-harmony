@@ -17,6 +17,9 @@ import {
   nativeResume,
   onNativeFocusChanged,
   nativeSendQuit,
+  nativeRequestQuit,
+  nativeRunningThreads,
+  nativeReleaseSession,
   onNativeKeyDown,
   onNativeTextInput,
   setScreenResolution
@@ -118,6 +121,8 @@ export interface NapiCallback {
   setCustomCursorandCreate(pixelmapCreated: image.PixelMap, focusX: number, focusY: number): void
 }
 
+let customCursorWindowId: number = -1
+
 export class ArkNapiCallback implements NapiCallback {
   getNodeByWindowId(windowId: number) {
     return getNodeByWindowId(windowId);
@@ -180,22 +185,35 @@ export class ArkNapiCallback implements NapiCallback {
   }
 
   setCustomCursorandCreate(pixelmapCreated: image.PixelMap, focusX: number, focusY: number) {
+    const releaseLocal = () => {
+      try { pixelmapCreated.release() } catch (e) { /* already released */ }
+    }
     window.getLastWindow(sdlPageContext, (error: BusinessError, windowClass: window.Window) => {
       if (error.code) {
         console.error('Failed to obtain the top window. Cause: ' + JSON.stringify(error))
+        releaseLocal()
         return
       }
       let windowId = windowClass.getWindowProperties().id
       if (windowId < 0) {
         console.log(`Invalid windowId`)
+        releaseLocal()
         return
       }
+      customCursorWindowId = windowId
       try {
         pointer.setCustomCursor(windowId, pixelmapCreated, focusX, focusY).then(() => {
           console.log(`Successfully set custom pointer`)
+        }).catch((e: BusinessError) => {
+          console.log(`Failed to set the custom pointer: ${JSON.stringify(e)}`)
+        }).finally(() => {
+          // MMI server duplicates the cursor buffer on its side once setCustomCursor resolves;
+          // release our PixelMap so its 4KB ashmem fd/mapping is not leaked per session.
+          releaseLocal()
         })
       } catch (error) {
         console.log(`Failed to set the custom pointer, error=${JSON.stringify(error)}`)
+        releaseLocal()
       }
     })
   }
@@ -416,7 +434,46 @@ export function notifySdlAboutToAppear(resourceMannagerContext: Context, windowI
 }
 
 export function notifySdlAboutToDisappear() {
-  nativeSendQuit()
+  nativeRequestQuit()
+}
+
+// A4: non-blocking session teardown protocol.
+//   requestSdlQuit()      -> push SDL_QUIT (never blocks ArkUI thread)
+//   sdlRunningThreads()   -> count of game main threads still running
+//   releaseSdlSession()   -> once threads == 0: join handles, release tsfn/ref (idempotent)
+export function requestSdlQuit(): void {
+  nativeRequestQuit()
+}
+
+export function sdlRunningThreads(): number {
+  try {
+    return nativeRunningThreads()
+  } catch (err) {
+    return -1
+  }
+}
+
+// Restore the default system pointer after a game used a custom cursor, so the
+// cursor neither lingers on the library UI nor pins its window-side buffer.
+export function resetSdlCustomCursor(): void {
+  const wid = customCursorWindowId
+  customCursorWindowId = -1
+  if (wid < 0) {
+    return
+  }
+  try {
+    pointer.setPointerStyle(wid, pointer.PointerStyle.DEFAULT).catch(() => {})
+  } catch (e) {
+  }
+}
+
+export function releaseSdlSession(): boolean {
+  resetSdlCustomCursor()
+  try {
+    return nativeReleaseSession()
+  } catch (err) {
+    return false
+  }
 }
 
 export function notifySdlKeyDown(keyCode: number) {
