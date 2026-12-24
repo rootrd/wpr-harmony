@@ -1,6 +1,6 @@
 # 转手文档（HANDOVER）
 
-> 更新时间：2026-12-24 · 仓库：`rootrd/wpr-harmony`（`main`）· 最新提交：`19e4ba5`
+> 更新时间：2026-12-24 · 仓库：`rootrd/wpr-harmony`（`main`）· 最新提交：`c8d4a9a`（本文件所在提交；代码提交为 `19e4ba5`）
 > 版本：`0.2.0`（`versionCode 1000200`，尚未打 tag / 发布 0.2.0 Release；线上最新 Release 仍为 `v0.1.0`）
 > 运行时负载版本：`p-42b42b50fa25d7bc`（176 文件 / 21,780,008 字节）
 > 目标设备：HUAWEI MatePad Air（2800×1840，Maleoon 920，GLES 3.2，HarmonyOS API 26），包名 `com.rootrd.wpr`
@@ -219,7 +219,7 @@ HDC=".../hdc.exe" python scripts/soak/run_soak.py --mode longrun --minutes 60 --
 # 2. 仓库与生成文件
 cd /c/Users/Administrator/WorkBuddy/2026-12-23-12-35-19/wpr-publish
 git status --short                 # 应为干净
-git log --oneline -3               # 应为 19e4ba5 或更新
+git log --oneline -3               # 应为 c8d4a9a 或更新
 python scripts/gen_payload_version.py --check
 python scripts/release/bump_version.py --print   # {"versionName": "0.2.0", "versionCode": 1000200}
 # 3. 主机单测（Linux 构建机或 CI）
