@@ -68,7 +68,7 @@ THIRD-PARTY-NOTICES.md   第三方组件声明（组件/版本/来源/许可/修
 LICENSES/                第三方许可证原文（MIT、zlib、MS-PL、BSD-3、LGPL-2.1、Mono 等）
 ```
 
-文档入口：[架构说明](docs/architecture.md) · [排障指南](docs/troubleshooting.md) · [错误码](docs/error-codes.md) · [兼容性矩阵](docs/compatibility.md) · [渲染覆盖](docs/render-coverage.md) · [设备与 GPU 矩阵](docs/device-matrix.md) · [音频栈](docs/audio.md) · [输入矩阵](docs/input-matrix.md) · [性能基线](docs/performance.md) · [长稳报告](docs/soak-report.md) · [安全审计](docs/security-audit.md) · [发布签名](docs/release-signing.md) · [更新日志](docs/CHANGELOG.md) · [发版清单](docs/release-checklist.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD-PARTY-NOTICES.md)
+文档入口：[转手文档](HANDOVER.md) · [架构说明](docs/architecture.md) · [排障指南](docs/troubleshooting.md) · [错误码](docs/error-codes.md) · [兼容性矩阵](docs/compatibility.md) · [渲染覆盖](docs/render-coverage.md) · [设备与 GPU 矩阵](docs/device-matrix.md) · [音频栈](docs/audio.md) · [输入矩阵](docs/input-matrix.md) · [性能基线](docs/performance.md) · [长稳报告](docs/soak-report.md) · [安全审计](docs/security-audit.md) · [发布签名](docs/release-signing.md) · [更新日志](docs/CHANGELOG.md) · [发版清单](docs/release-checklist.md) · [贡献指南](CONTRIBUTING.md) · [第三方声明](THIRD-PARTY-NOTICES.md)
 
 ### 原生库（`hap/entry/libs/arm64-v8a/`）
 
@@ -169,7 +169,7 @@ python scripts/release/bump_version.py --print    # 当前版本/versionCode
 - WMA 音乐为首次启动时就地转换（数秒~20 秒），之后直接启动。
 - 成就以 JSONL 通知 + toast 呈现；无在线成就/商店/联网服务。
 - 手柄（GameControllerKit）、外接键鼠、多点手势需按 `docs/input-matrix.md` 的 InputProbe 清单在具备外设时逐项验收；软键盘文本输入已接通 `TextInputBridge`；振动与 `Guide` 消息框已接入（见 C7），传感器（加速度计）为固定默认值降级。
-- 界面文案目前为中文优先（资源文件已提供 `zh_CN`/`en_US` 的应用名与权限说明，完整界面双语见路线图 E6）。
+- 界面文案为中文优先（仅应用名与权限说明提供 `zh_CN`/`en_US` 资源）；**界面多语言（E6）已明确不在计划内**。
 
 ## 许可与第三方组件
 
