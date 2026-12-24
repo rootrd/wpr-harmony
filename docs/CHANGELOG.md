@@ -30,6 +30,9 @@
 - **F4 许可合规**：新增 `THIRD-PARTY-NOTICES.md`、`LICENSES/`（MIT、zlib、MS-PL、BSD-3、LGPL-2.1、Mono、FNA3D、FAudio、SDL2、Theorafile、libogg/libvorbis/libtheora）与 FFmpeg 重链接脚本 `native/relink-ffmpeg.sh`。
 - **G4 文档**：新增 `docs/architecture.md`（含 Mermaid 分层/时序图）、`docs/troubleshooting.md`、`CONTRIBUTING.md`、Issue/PR 模板，以及 C1/C4/D4/C5/C6/D1/D6/F3/F5/G7 的矩阵与审计文档。
 - **A3/D3**：监听窗口尺寸变化刷新安全区避让；列表与覆盖层按系统避让区（`TYPE_SYSTEM`）偏移。
+- **D5 包体与内存**：新增 `scripts/payload/prune_runtime.py` 白名单裁剪托管负载（45.96 MB → 20.77 MB，176 文件），设备侧运行时副本 48 MB → 22 MB；`libSDL2.so`/`libtheorafile.so`/`libz.so` 执行 `llvm-strip --strip-unneeded`；HAP 约 57 MB → 32.08 MB。版本戳混入解包布局版本（`PAYLOAD_LAYOUT = 2`），`RuntimeUnpacker` 在版本变化时先清理旧运行时目录再解包，升级不再残留旧程序集。真机回归：冷启 747 ms、启动→RUNNING 367 ms、FPS 99.0/95.3、PSS 364.0 MB、CPU 11.4%。
+- **E2 主题、布局与无障碍**：颜色全部资源化（`resources/base/element/color.json` 浅色 + `resources/dark/element/color.json` 深色，52 个语义色 token）；「关于」新增「外观」切换（跟随系统 / 浅色 / 深色，经 `ApplicationContext.setColorMode` 即时生效并持久化到 `theme.txt`）；宽屏（≥ 840 vp）列表自动切换两栏。
+- **G5 懒加载**：首页列表改为 `List` + `LazyForEach`（自定义 `AppListSource` 数据源），仅构建可视区域条目，过滤/排序/状态变化按 key 增量刷新。
 - **测试工具**：`scripts/perf/collect_perf.py`（冷启/启动/FPS/PSS/CPU）、`scripts/soak/run_soak.py`（longrun/launchcycle/bgfg/touch）。
 
 ## [0.1.0] - 2026-12-23

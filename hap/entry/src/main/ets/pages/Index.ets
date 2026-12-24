@@ -9,6 +9,7 @@ import common from '@ohos.app.ability.common';
 import fileIo from '@ohos.file.fs';
 import image from '@ohos.multimedia.image';
 import window from '@ohos.window';
+import ConfigurationConstant from '@ohos.app.ability.ConfigurationConstant';
 import { UIContext } from '@ohos.arkui.UIContext';
 import { addRootNode, removeRootNode } from '../service/adapter_c/utils/AdapterTs';
 import { NodeParams, NodeType, ViewNodeController } from '../service/adapter_c/common/Node';
@@ -49,6 +50,42 @@ interface AchToastItem {
   name: string;
   score: number;
   description: string;
+}
+
+// G5: lazy data source for the installed-game list (LazyForEach). Only the
+// items inside the viewport are built; reload notifies the framework when the
+// filtered/sorted snapshot changes.
+class AppListSource implements IDataSource {
+  private listeners: DataChangeListener[] = [];
+  private items: InstalledApp[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): InstalledApp {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const i = this.listeners.indexOf(listener);
+    if (i >= 0) {
+      this.listeners.splice(i, 1);
+    }
+  }
+
+  update(items: InstalledApp[]): void {
+    this.items = items;
+    this.listeners.forEach((l: DataChangeListener) => {
+      l.onDataReloaded();
+    });
+  }
 }
 
 @Entry
@@ -104,6 +141,10 @@ struct Index {
   @State private achGroups: AchievementGroup[] = [];
   @State private achClearArmed: boolean = false;
   @State private sizeMap: Map<string, string> = new Map();
+  private appSource: AppListSource = new AppListSource();
+  @State private listCount: number = 0;
+  @State private themeMode: string = 'system'; // E2: system | light | dark
+  @State private winWidth: number = 0; // vp, drives the two-column wide layout
   private sdlPausedByLifecycle: boolean = false;
   private activeProductId: string = '';
   private releaseInProgress: boolean = false;
@@ -126,6 +167,9 @@ struct Index {
   aboutToAppear(): void {
     WprCore.ensureDirs();
     this.apps = WprCore.loadApps();
+    this.syncAppSource();
+    this.themeMode = WprCore.readTheme();
+    this.applyTheme();
     this.refreshRuntime();
     this.loadAllIcons();
     const crash = WprCore.consumeCrashLog();
@@ -458,6 +502,7 @@ struct Index {
     next.unshift(entry);
     this.apps = next;
     WprCore.saveApps(next);
+    this.syncAppSource();
     this.message = `已安装 ${entry.title}（${extracted} 个文件${wmaCount > 0 ? '，' + wmaCount + ' 个 WMA' : ''}）`;
     this.loadIcon(entry);
     if (wmaCount > 0) this.scheduleIdlePreconvert(600);
@@ -491,6 +536,7 @@ struct Index {
     const next = this.apps.filter((a: InstalledApp) => a.productId !== app.productId);
     this.apps = next;
     WprCore.saveApps(next);
+    this.syncAppSource();
     if (this.iconMap.has(app.productId)) {
       const old = this.iconMap.get(app.productId);
       const map = new Map<string, image.PixelMap>();
@@ -873,6 +919,35 @@ struct Index {
     }
   }
 
+  // ---------------------------------------------------------------- E2: appearance, layout & accessibility
+
+  // Applies the persisted appearance preference on top of the system colour mode.
+  // Resource-qualified colours (resources/base = light, resources/dark = dark) switch
+  // together with the application colour mode, so no component needs manual repaint.
+  private applyTheme(): void {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const mode = this.themeMode === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+        : (this.themeMode === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+          : ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      ctx.getApplicationContext().setColorMode(mode);
+    } catch (err) {
+      // keep current colours if the runtime rejects the mode
+    }
+  }
+
+  private themeLabel(): string {
+    if (this.themeMode === 'dark') return '深色';
+    if (this.themeMode === 'light') return '浅色';
+    return '跟随系统';
+  }
+
+  private cycleTheme(): void {
+    this.themeMode = this.themeMode === 'system' ? 'light' : (this.themeMode === 'light' ? 'dark' : 'system');
+    WprCore.writeTheme(this.themeMode);
+    this.applyTheme();
+  }
+
   // ---------------------------------------------------------------- D3/A3: safe area & window
 
   private updateSafeArea(): void {
@@ -883,6 +958,8 @@ struct Index {
           const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
           const top = area.topRect.height;
           this.topInset = top > 0 ? Math.round(this.getUIContext().px2vp(top)) : 0;
+          const rect = win.getWindowProperties().windowRect;
+          this.winWidth = Math.round(this.getUIContext().px2vp(rect.width));
         } catch (err) {
           // keep previous inset
         }
@@ -919,6 +996,12 @@ struct Index {
   }
 
   // ---------------------------------------------------------------- E3: list management
+
+  private syncAppSource(): void {
+    const list = this.visibleApps();
+    this.appSource.update(list);
+    this.listCount = list.length;
+  }
 
   private visibleApps(): InstalledApp[] {
     const q = this.searchText.trim().toLowerCase();
@@ -1238,6 +1321,7 @@ struct Index {
       const launched: InstalledApp = this.withLastLaunch(app, new Date().toISOString());
       const nextApps: InstalledApp[] = this.apps.map((a: InstalledApp) => a.productId === app.productId ? launched : a);
       this.apps = nextApps;
+      this.syncAppSource();
       try {
         WprCore.saveApps(nextApps);
       } catch (err) {
@@ -1265,18 +1349,18 @@ struct Index {
           .height(56)
           .borderRadius(12)
           .objectFit(ImageFit.Cover)
-          .backgroundColor('#2B3A57')
+          .backgroundColor($r('app.color.bg_icon'))
       } else {
         Column() {
           Text(app.title.slice(0, 1).toUpperCase())
             .fontSize(26)
             .fontWeight(FontWeight.Bold)
-            .fontColor('#E8EEF9')
+            .fontColor($r('app.color.text_strong'))
         }
         .width(56)
         .height(56)
         .borderRadius(12)
-        .backgroundColor('#2B3A57')
+        .backgroundColor($r('app.color.bg_icon'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1284,32 +1368,32 @@ struct Index {
         Text(app.title)
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
-          .fontColor('#F2F6FC')
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(`${app.publisher} · v${app.version || '?'} · ${app.runtimeType}`)
           .fontSize(12)
-          .fontColor('#8FA3C4')
+          .fontColor($r('app.color.text_muted'))
           .margin({ top: 4 })
         Text(`${app.entryPointAssembly}.dll · ${app.assemblyParts.length} 个程序集 · ${app.wmaCount} 个 WMA`)
           .fontSize(11)
-          .fontColor('#6B80A3')
+          .fontColor($r('app.color.text_faint'))
           .margin({ top: 4 })
         Row() {
           Text(this.appStateText(app))
             .fontSize(11)
-            .fontColor(this.appStateText(app) === '运行中' ? '#7CE0A8' : '#8FA3C4')
+            .fontColor(this.appStateText(app) === '运行中' ? $r('app.color.ok_text') : $r('app.color.text_muted'))
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
             .borderRadius(6)
-            .backgroundColor('#22304A')
+            .backgroundColor($r('app.color.bg_chip'))
           Text(this.cardSizeText(app))
             .fontSize(11)
-            .fontColor('#6B80A3')
+            .fontColor($r('app.color.text_faint'))
             .margin({ left: 8 })
           if (app.lastLaunchTime !== undefined && app.lastLaunchTime.length > 0) {
             Text('上次运行 ' + this.formatTime(app.lastLaunchTime))
               .fontSize(11)
-              .fontColor('#6B80A3')
+              .fontColor($r('app.color.text_faint'))
               .margin({ left: 8 })
           }
         }
@@ -1323,22 +1407,22 @@ struct Index {
         .fontSize(14)
         .height(36)
         .enabled(this.rtUnpackState === 'ready' && this.sessionPhase === 'idle')
-        .backgroundColor(this.rtUnpackState === 'ready' && this.sessionPhase === 'idle' ? '#2F6FED' : '#3B4A63')
+        .backgroundColor(this.rtUnpackState === 'ready' && this.sessionPhase === 'idle' ? $r('app.color.accent') : $r('app.color.bg_disabled'))
         .onClick(() => this.launch(app))
       Button('卸载')
         .fontSize(13)
         .height(36)
         .enabled(this.sessionPhase === 'idle' && !this.sdlActive)
-        .backgroundColor(this.sessionPhase === 'idle' && !this.sdlActive ? '#3A2630' : '#242A36')
-        .fontColor('#F0A0AE')
+        .backgroundColor(this.sessionPhase === 'idle' && !this.sdlActive ? $r('app.color.bg_danger_dim') : $r('app.color.bg_off'))
+        .fontColor($r('app.color.danger_soft'))
         .margin({ left: 8 })
         .onClick(() => this.askUninstall(app))
     }
     .width('100%')
     .padding(14)
     .borderRadius(14)
-    .backgroundColor('#1B2437')
-    .border({ width: 1, color: '#2A3852' })
+    .backgroundColor($r('app.color.bg_card'))
+    .border({ width: 1, color: $r('app.color.border_card') })
   }
 
   build() {
@@ -1350,10 +1434,10 @@ struct Index {
             Text('WPR · WP7/8 XNA 运行器')
               .fontSize(22)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F2F6FC')
+              .fontColor($r('app.color.text_primary'))
             Text('在鸿蒙设备上运行 Windows Phone 7/8 XNA 游戏')
               .fontSize(12)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .margin({ top: 4 })
           }
           .alignItems(HorizontalAlign.Start)
@@ -1362,29 +1446,29 @@ struct Index {
           Button('成就')
             .fontSize(13)
             .height(36)
-            .backgroundColor('#25324B')
+            .backgroundColor($r('app.color.bg_input'))
             .margin({ right: 8 })
             .onClick(() => { this.openAchievements(); })
           Button('存储')
             .fontSize(13)
             .height(36)
-            .backgroundColor('#25324B')
+            .backgroundColor($r('app.color.bg_input'))
             .margin({ right: 8 })
             .onClick(() => { this.openStorage(); })
           Button('关于')
             .fontSize(13)
             .height(36)
-            .backgroundColor('#25324B')
+            .backgroundColor($r('app.color.bg_input'))
             .onClick(() => { this.showAbout = true; })
           Button('运行时状态')
             .fontSize(13)
             .height(36)
-            .backgroundColor('#25324B')
+            .backgroundColor($r('app.color.bg_input'))
             .onClick(() => { this.refreshRuntime(); this.showRuntime = true; })
           Button('导入 XAP')
             .fontSize(13)
             .height(36)
-            .backgroundColor('#2F6FED')
+            .backgroundColor($r('app.color.accent'))
             .margin({ left: 10 })
             .onClick(() => this.importXap())
         }
@@ -1395,17 +1479,17 @@ struct Index {
           Row() {
             Text(this.message)
               .fontSize(13)
-              .fontColor('#B8D0FF')
+              .fontColor($r('app.color.text_link'))
             Blank()
             Text('×')
               .fontSize(16)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .onClick(() => this.message = '')
           }
           .width('100%')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .borderRadius(10)
-          .backgroundColor('#1E2E4A')
+          .backgroundColor($r('app.color.bg_elev'))
           .margin({ bottom: 10 })
         }
 
@@ -1414,14 +1498,14 @@ struct Index {
           Row() {
             Text(this.wmaBanner)
               .fontSize(12)
-              .fontColor('#B8D0FF')
+              .fontColor($r('app.color.text_link'))
               .layoutWeight(1)
               .maxLines(2)
             if (this.wmaCancelable) {
               Button('取消')
                 .fontSize(12)
                 .height(30)
-                .backgroundColor('#334155')
+                .backgroundColor($r('app.color.bg_button'))
                 .margin({ left: 8 })
                 .onClick(() => this.cancelWmaPre())
             }
@@ -1429,7 +1513,7 @@ struct Index {
           .width('100%')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .borderRadius(10)
-          .backgroundColor('#1B2A44')
+          .backgroundColor($r('app.color.bg_deep_sel'))
           .margin({ bottom: 10 })
         }
 
@@ -1439,13 +1523,13 @@ struct Index {
             Row() {
               Text(this.rtUnpackState === 'error' ? '● 运行环境准备失败' : '● 正在准备运行环境 ' + this.rtUnpackDone + '/' + this.rtUnpackTotal)
                 .fontSize(13)
-                .fontColor(this.rtUnpackState === 'error' ? '#F08080' : '#B8D0FF')
+                .fontColor(this.rtUnpackState === 'error' ? $r('app.color.danger_text') : $r('app.color.text_link'))
               Blank()
               if (this.rtUnpackState === 'error') {
                 Button('重试')
                   .fontSize(12)
                   .height(30)
-                  .backgroundColor('#334155')
+                  .backgroundColor($r('app.color.bg_button'))
                   .onClick(() => this.retryUnpack())
               }
             }
@@ -1456,12 +1540,12 @@ struct Index {
                 .margin({ top: 8 })
               Text('首次启动正在解压 Mono/FNA 运行时，期间可浏览列表，解包完成后自动开放启动')
                 .fontSize(11)
-                .fontColor('#8FA3C4')
+                .fontColor($r('app.color.text_muted'))
                 .margin({ top: 6 })
             } else {
               Text(this.rtUnpackError + '（已完成 ' + this.rtUnpackDone + '/' + this.rtUnpackTotal + '）')
                 .fontSize(12)
-                .fontColor('#F0B273')
+                .fontColor($r('app.color.warn_text'))
                 .margin({ top: 6 })
             }
           }
@@ -1469,7 +1553,7 @@ struct Index {
           .alignItems(HorizontalAlign.Start)
           .padding({ left: 14, right: 14, top: 10, bottom: 10 })
           .borderRadius(10)
-          .backgroundColor(this.rtUnpackState === 'error' ? '#331E24' : '#1E2E4A')
+          .backgroundColor(this.rtUnpackState === 'error' ? $r('app.color.bg_err_dim') : $r('app.color.bg_elev'))
           .margin({ bottom: 12 })
         }
 
@@ -1478,17 +1562,17 @@ struct Index {
           Row() {
             Text(this.runtime.ready ? '● 运行时就绪' : '● 缺少 OHOS Mono/FNA 运行时')
               .fontSize(12)
-              .fontColor(this.runtime.ready ? '#7CE0A8' : '#F0B273')
+              .fontColor(this.runtime.ready ? $r('app.color.ok_text') : $r('app.color.warn_text'))
             Blank()
             Text(`缺失 ${this.runtime.missing.length} 项 · 查看详情`)
               .fontSize(12)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .onClick(() => this.showRuntime = true)
           }
           .width('100%')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .borderRadius(10)
-          .backgroundColor(this.runtime.ready ? '#173028' : '#2F271C')
+          .backgroundColor(this.runtime.ready ? $r('app.color.bg_ok_dim') : $r('app.color.bg_warn_dim2'))
           .margin({ bottom: 12 })
         }
 
@@ -1498,10 +1582,10 @@ struct Index {
             Column() {
               Text(this.crashBanner)
                 .fontSize(13)
-                .fontColor('#F0B273')
+                .fontColor($r('app.color.warn_text'))
               Text('可查看详情，或导出日志后反馈')
                 .fontSize(11)
-                .fontColor('#C9A27A')
+                .fontColor($r('app.color.text_tan'))
                 .margin({ top: 2 })
             }
             .alignItems(HorizontalAlign.Start)
@@ -1510,21 +1594,21 @@ struct Index {
             Button('查看')
               .fontSize(12)
               .height(30)
-              .backgroundColor('#3A2E24')
-              .fontColor('#F0B273')
+              .backgroundColor($r('app.color.bg_warn_dim'))
+              .fontColor($r('app.color.warn_text'))
               .onClick(() => this.showCrash = true)
             Button('导出')
               .fontSize(12)
               .height(30)
-              .backgroundColor('#3A2E24')
-              .fontColor('#F0B273')
+              .backgroundColor($r('app.color.bg_warn_dim'))
+              .fontColor($r('app.color.warn_text'))
               .margin({ left: 8 })
               .onClick(() => this.exportCrash())
             Button('忽略')
               .fontSize(12)
               .height(30)
-              .backgroundColor('#25324B')
-              .fontColor('#8FA3C4')
+              .backgroundColor($r('app.color.bg_input'))
+              .fontColor($r('app.color.text_muted'))
               .margin({ left: 8 })
               .onClick(() => {
                 this.crashBanner = '';
@@ -1534,7 +1618,7 @@ struct Index {
           .width('100%')
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .borderRadius(10)
-          .backgroundColor('#2F271C')
+          .backgroundColor($r('app.color.bg_warn_dim2'))
           .margin({ bottom: 12 })
         }
 
@@ -1544,59 +1628,68 @@ struct Index {
             TextInput({ placeholder: '搜索名称 / 发行商 / ProductID', text: this.searchText })
               .height(36)
               .fontSize(13)
-              .backgroundColor('#1B2437')
-              .fontColor('#E8EEF9')
-              .placeholderColor('#6B80A3')
+              .backgroundColor($r('app.color.bg_card'))
+              .fontColor($r('app.color.text_strong'))
+              .placeholderColor($r('app.color.text_faint'))
               .layoutWeight(1)
-              .onChange((v: string) => { this.searchText = v; })
+              .onChange((v: string) => { this.searchText = v; this.syncAppSource(); })
             Button(this.sortRecent ? '按最近运行' : '按名称')
               .fontSize(12)
               .height(36)
-              .backgroundColor('#25324B')
+              .backgroundColor($r('app.color.bg_input'))
               .margin({ left: 10 })
-              .onClick(() => { this.sortRecent = !this.sortRecent; })
+              .onClick(() => { this.sortRecent = !this.sortRecent; this.syncAppSource(); })
           }
           .width('100%')
           .padding({ left: 20, right: 20, bottom: 10 })
         }
 
-        Scroll() {
-          Column() {
-            if (this.apps.length === 0) {
+        List({ space: 10 }) {
+          if (this.apps.length === 0) {
+            ListItem() {
               Column() {
                 Text('尚未安装 XAP 游戏')
                   .fontSize(18)
-                  .fontColor('#C7D5EC')
+                  .fontColor($r('app.color.text_soft'))
                 Text('点击右上角「导入 XAP」选择已解密的 WP7/8 XNA 游戏包')
                   .fontSize(13)
-                  .fontColor('#7D91B4')
+                  .fontColor($r('app.color.text_dim'))
                   .margin({ top: 10 })
                   .textAlign(TextAlign.Center)
               }
               .width('100%')
               .padding({ top: 80 })
-            } else if (this.visibleApps().length === 0) {
+            }
+          } else if (this.listCount === 0) {
+            ListItem() {
               Column() {
                 Text('没有匹配「' + this.searchText + '」的游戏')
                   .fontSize(15)
-                  .fontColor('#8FA3C4')
+                  .fontColor($r('app.color.text_muted'))
               }
               .width('100%')
               .padding({ top: 60 })
-            } else {
-              ForEach(this.visibleApps(), (app: InstalledApp) => {
-                this.AppCard(app)
-              }, (app: InstalledApp) => app.productId + '_' + app.title)
             }
+          } else {
+            LazyForEach(this.appSource, (app: InstalledApp) => {
+              ListItem() {
+                this.AppCard(app)
+              }
+            }, (app: InstalledApp) =>
+              app.productId + '|' + app.title + '|' + (app.lastLaunchTime ?? '') + '|' +
+              this.appStateText(app) + '|' + (this.sizeMap.get(app.productId) ?? '') + '|' +
+              (this.iconMap.has(app.productId) ? '1' : '0') + '|' +
+              this.sessionPhase + '|' + this.rtUnpackState + '|' + (this.sdlActive ? '1' : '0'))
           }
-          .width('100%')
-          .padding({ left: 20, right: 20, bottom: 24 })
         }
+        .lanes(this.winWidth >= 840 ? 2 : 1, 12)
+        .width('100%')
+        .padding({ left: 20, right: 20, bottom: 24 })
         .layoutWeight(1)
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#111827')
+      .backgroundColor($r('app.color.bg_page'))
 
       // Import review overlay
       if (this.pending) {
@@ -1605,34 +1698,34 @@ struct Index {
             Text('XAP 包信息')
               .fontSize(19)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F2F6FC')
-            Text(`标题: ${this.pending.manifest.title}`).fontSize(14).fontColor('#C7D5EC').margin({ top: 14 })
-            Text(`ProductID: ${this.pending.manifest.productId}`).fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+              .fontColor($r('app.color.text_primary'))
+            Text(`标题: ${this.pending.manifest.title}`).fontSize(14).fontColor($r('app.color.text_soft')).margin({ top: 14 })
+            Text(`ProductID: ${this.pending.manifest.productId}`).fontSize(13).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
             Text(`RuntimeType: ${this.pending.manifest.runtimeType} · 版本: ${this.pending.manifest.version}`)
-              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+              .fontSize(13).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
             Text(`入口: ${this.pending.manifest.entryPointAssembly}.dll → ${this.pending.manifest.entryPointType}`)
-              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+              .fontSize(13).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
             Text(`ZIP 条目: ${this.pending.entryCount} · 程序集: ${this.pending.manifest.assemblyParts.length} · 解压后约 ${WprCore.formatBytes(this.pending.uncompressedBytes ?? 0)}`)
-              .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+              .fontSize(13).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
             if (this.isInstalledProductId(this.pending!.manifest.productId)) {
               Text('已安装同 ProductID 的应用，继续将覆盖旧版本（存档与成就保留）')
-                .fontSize(12).fontColor('#F0B273').margin({ top: 8 })
+                .fontSize(12).fontColor($r('app.color.warn_text')).margin({ top: 8 })
             }
             Row() {
-              Button('取消').backgroundColor('#334155').onClick(() => this.pending = null)
-              Button('安装').backgroundColor('#2F6FED').margin({ left: 12 }).onClick(() => this.confirmInstall())
+              Button('取消').backgroundColor($r('app.color.bg_button')).onClick(() => this.pending = null)
+              Button('安装').backgroundColor($r('app.color.accent')).margin({ left: 12 }).onClick(() => this.confirmInstall())
             }
             .margin({ top: 20 })
           }
           .width('86%')
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1640,10 +1733,10 @@ struct Index {
       if (this.installing) {
         Column() {
           Column() {
-            Text('正在安装游戏').fontSize(19).fontWeight(FontWeight.Bold).fontColor('#F2F6FC')
+            Text('正在安装游戏').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
             Text(this.installPhase)
               .fontSize(13)
-              .fontColor('#9DB0D0')
+              .fontColor($r('app.color.text_secondary'))
               .margin({ top: 12 })
             Progress({
               value: this.installCur,
@@ -1651,15 +1744,15 @@ struct Index {
               type: ProgressType.Linear
             })
               .width('100%')
-              .color('#2F6FED')
-              .backgroundColor('#334155')
+              .color($r('app.color.accent'))
+              .backgroundColor($r('app.color.bg_button'))
               .margin({ top: 14 })
             Row() {
-              Text(`${this.installCur} / ${this.installTotal}`).fontSize(12).fontColor('#8FA3C4')
+              Text(`${this.installCur} / ${this.installTotal}`).fontSize(12).fontColor($r('app.color.text_muted'))
               Blank()
               Text(`${this.installTotal > 0 ? Math.min(100, Math.round(this.installCur * 100 / this.installTotal)) : 0}%`)
                 .fontSize(12)
-                .fontColor('#8FA3C4')
+                .fontColor($r('app.color.text_muted'))
             }
             .width('100%')
             .margin({ top: 8 })
@@ -1667,7 +1760,7 @@ struct Index {
               .width('100%')
               .height(38)
               .fontSize(14)
-              .backgroundColor('#334155')
+              .backgroundColor($r('app.color.bg_button'))
               .enabled(!this.installCancelling)
               .margin({ top: 16 })
               .onClick(() => this.cancelInstall())
@@ -1675,12 +1768,12 @@ struct Index {
           .width('72%')
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1692,16 +1785,16 @@ struct Index {
               Text('OHOS 运行时组件')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F2F6FC')
+                .fontColor($r('app.color.text_primary'))
               Blank()
-              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showRuntime = false)
+              Text('×').fontSize(20).fontColor($r('app.color.text_muted')).onClick(() => this.showRuntime = false)
             }
             .width('100%')
 
             Text('执行 XNA 游戏需要为鸿蒙编译的 Mono/FNA 原生栈，\n放到 filesDir/wpr/runtime/ 后即可启动游戏。\nJIT 动态代码执行: ' +
               (this.runtime!.jitAvailable ? '支持' : '不支持'))
               .fontSize(12)
-              .fontColor('#9DB0D0')
+              .fontColor($r('app.color.text_secondary'))
               .margin({ top: 8 })
 
             Scroll() {
@@ -1709,9 +1802,9 @@ struct Index {
                 ForEach(Object.keys(this.runtime!.libs), (lib: string) => {
                   Row() {
                     Text(this.runtime!.libs[lib] ? '✓' : '✗')
-                      .fontColor(this.runtime!.libs[lib] ? '#7CE0A8' : '#F08080')
+                      .fontColor(this.runtime!.libs[lib] ? $r('app.color.ok_text') : $r('app.color.danger_text'))
                       .fontSize(14)
-                    Text(lib).fontSize(13).fontColor('#C7D5EC').margin({ left: 8 })
+                    Text(lib).fontSize(13).fontColor($r('app.color.text_soft')).margin({ left: 8 })
                   }
                   .width('100%')
                   .padding({ top: 5, bottom: 5 })
@@ -1719,9 +1812,9 @@ struct Index {
                 ForEach(Object.keys(this.runtime!.assemblies), (asm: string) => {
                   Row() {
                     Text(this.runtime!.assemblies[asm] ? '✓' : '✗')
-                      .fontColor(this.runtime!.assemblies[asm] ? '#7CE0A8' : '#F08080')
+                      .fontColor(this.runtime!.assemblies[asm] ? $r('app.color.ok_text') : $r('app.color.danger_text'))
                       .fontSize(14)
-                    Text(asm).fontSize(13).fontColor('#C7D5EC').margin({ left: 8 })
+                    Text(asm).fontSize(13).fontColor($r('app.color.text_soft')).margin({ left: 8 })
                   }
                   .width('100%')
                   .padding({ top: 5, bottom: 5 })
@@ -1734,19 +1827,19 @@ struct Index {
 
             Button('关闭')
               .width('100%')
-              .backgroundColor('#2F6FED')
+              .backgroundColor($r('app.color.accent'))
               .margin({ top: 12 })
               .onClick(() => this.showRuntime = false)
           }
           .width('82%')
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1757,31 +1850,31 @@ struct Index {
             Text('无法启动游戏')
               .fontSize(19)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F0B273')
+              .fontColor($r('app.color.warn_text'))
             Text(this.showLaunchInfo.message ?? this.showLaunchInfo.code)
               .fontSize(14)
-              .fontColor('#C7D5EC')
+              .fontColor($r('app.color.text_soft'))
               .margin({ top: 12 })
             if (this.showLaunchInfo.runtime) {
               Text('缺失组件:\n' + this.showLaunchInfo.runtime.missing.join('\n'))
                 .fontSize(12)
-                .fontColor('#9DB0D0')
+                .fontColor($r('app.color.text_secondary'))
                 .margin({ top: 10 })
             }
             Button('知道了')
-              .backgroundColor('#2F6FED')
+              .backgroundColor($r('app.color.accent'))
               .margin({ top: 16 })
               .onClick(() => this.showLaunchInfo = null)
           }
           .width('82%')
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1793,11 +1886,11 @@ struct Index {
               Text('崩溃日志')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F2F6FC')
+                .fontColor($r('app.color.text_primary'))
               Blank()
               Text('×')
                 .fontSize(20)
-                .fontColor('#8FA3C4')
+                .fontColor($r('app.color.text_muted'))
                 .onClick(() => this.showCrash = false)
             }
             .width('100%')
@@ -1805,7 +1898,7 @@ struct Index {
             Scroll() {
               Text(this.crashText)
                 .fontSize(11)
-                .fontColor('#C7D5EC')
+                .fontColor($r('app.color.text_soft'))
                 .width('100%')
             }
             .height('62%')
@@ -1813,14 +1906,14 @@ struct Index {
             .margin({ top: 10 })
             .padding(10)
             .borderRadius(8)
-            .backgroundColor('#0E1626')
+            .backgroundColor($r('app.color.bg_deepest'))
 
             Row() {
               Button('导出')
-                .backgroundColor('#334155')
+                .backgroundColor($r('app.color.bg_button'))
                 .onClick(() => this.exportCrash())
               Button('关闭')
-                .backgroundColor('#2F6FED')
+                .backgroundColor($r('app.color.accent'))
                 .margin({ left: 12 })
                 .onClick(() => this.showCrash = false)
             }
@@ -1829,12 +1922,12 @@ struct Index {
           .width('86%')
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
       }
 
@@ -1851,15 +1944,15 @@ struct Index {
             LoadingProgress()
               .width(20)
               .height(20)
-              .color('#9DC0FF')
+              .color($r('app.color.text_info'))
             Text(this.launchMusicText)
               .fontSize(13)
-              .fontColor('#E8EEF9')
+              .fontColor($r('app.color.text_strong'))
               .margin({ left: 10 })
           }
           .padding({ left: 16, right: 16, top: 10, bottom: 10 })
           .borderRadius(10)
-          .backgroundColor('#D9162136')
+          .backgroundColor($r('app.color.sheet_strong'))
         }
         .width('100%')
         .padding({ top: 48 + this.topInset })
@@ -1877,18 +1970,18 @@ struct Index {
             Column() {
               Text('成就解锁')
                 .fontSize(11)
-                .fontColor('#FFD98A')
+                .fontColor($r('app.color.warn_strong'))
               Text(this.achToast!.name)
                 .fontSize(15)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#FFFFFF')
+                .fontColor($r('app.color.on_accent'))
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .margin({ top: 2 })
               if (this.achToast!.score > 0) {
                 Text(`${this.achToast!.score} G`)
                   .fontSize(12)
-                  .fontColor('#FFD98A')
+                  .fontColor($r('app.color.warn_strong'))
                   .margin({ top: 2 })
               }
             }
@@ -1897,9 +1990,9 @@ struct Index {
           }
           .padding({ left: 16, right: 20, top: 10, bottom: 10 })
           .borderRadius(14)
-          .backgroundColor('#E61B2437')
-          .border({ width: 1, color: '#FFD98A' })
-          .shadow({ radius: 14, color: '#66000000' })
+          .backgroundColor($r('app.color.sheet_card'))
+          .border({ width: 1, color: $r('app.color.warn_strong') })
+          .shadow({ radius: 14, color: $r('app.color.scrim_soft') })
         }
         .width('100%')
         .position({ y: 24 + this.topInset })
@@ -1915,33 +2008,33 @@ struct Index {
               Text('存储与清理')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F2F6FC')
+                .fontColor($r('app.color.text_primary'))
               Blank()
-              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showStorage = false)
+              Text('×').fontSize(20).fontColor($r('app.color.text_muted')).onClick(() => this.showStorage = false)
             }
             .width('100%')
             Text(this.storageText)
               .fontSize(14)
-              .fontColor('#C7D5EC')
+              .fontColor($r('app.color.text_soft'))
               .lineHeight(24)
               .margin({ top: 14 })
               .width('100%')
             Text('「重建运行时」会删除已解包的运行时副本并从内置负载重新解压（不影响游戏与存档）；「清理日志」删除轮转的游戏日志文件。')
               .fontSize(11)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .margin({ top: 10 })
             Row() {
               Button('重建运行时')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(13)
-                .backgroundColor('#25324B')
+                .backgroundColor($r('app.color.bg_input'))
                 .onClick(() => this.rebuildRuntimeCopy())
               Button('清理日志')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(13)
-                .backgroundColor('#25324B')
+                .backgroundColor($r('app.color.bg_input'))
                 .margin({ left: 10 })
                 .onClick(() => this.clearGameLogs())
             }
@@ -1951,7 +2044,7 @@ struct Index {
               .width('100%')
               .height(38)
               .fontSize(13)
-              .backgroundColor('#2F6FED')
+              .backgroundColor($r('app.color.accent'))
               .margin({ top: 12 })
               .onClick(() => this.showStorage = false)
           }
@@ -1959,12 +2052,12 @@ struct Index {
           .constraintSize({ maxWidth: 520 })
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .zIndex(40)
@@ -1978,21 +2071,21 @@ struct Index {
               Text('关于 WPR')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F2F6FC')
+                .fontColor($r('app.color.text_primary'))
               Blank()
-              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showAbout = false)
+              Text('×').fontSize(20).fontColor($r('app.color.text_muted')).onClick(() => this.showAbout = false)
             }
             .width('100%')
 
             Column() {
-              Text(`版本  ${BUILD_VERSION}（${BUILD_VERSION_CODE}）`).fontSize(14).fontColor('#F2F6FC')
-              Text(`构建  ${BUILD_GIT_COMMIT} · ${BUILD_TIME}`).fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+              Text(`版本  ${BUILD_VERSION}（${BUILD_VERSION_CODE}）`).fontSize(14).fontColor($r('app.color.text_primary'))
+              Text(`构建  ${BUILD_GIT_COMMIT} · ${BUILD_TIME}`).fontSize(12).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
               Text(`运行时负载  ${RUNTIME_PAYLOAD_VERSION}（${RUNTIME_PAYLOAD_FILES} 个文件）`)
-                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+                .fontSize(12).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
               Text(`运行时状态  ${this.runtime && this.runtime.ready ? '就绪' : '缺少组件'}`)
-                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+                .fontSize(12).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
               Text(`运行环境解包  ${this.rtUnpackState === 'ready' ? '已完成' : this.rtUnpackDone + '/' + this.rtUnpackTotal}`)
-                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+                .fontSize(12).fontColor($r('app.color.text_secondary')).margin({ top: 6 })
             }
             .alignItems(HorizontalAlign.Start)
             .width('100%')
@@ -2000,31 +2093,46 @@ struct Index {
 
             Text('更新日志 0.2.0')
               .fontSize(13)
-              .fontColor('#C7D5EC')
+              .fontColor($r('app.color.text_soft'))
               .margin({ top: 14 })
             Text('· 前后台生命周期：切后台停帧并释放音频焦点，回前台恢复并重置计时\n· 退出确认与按游戏隔离存档；错误码、崩溃收集、异步解包、WMA 后台预转换\n· 运行时负载版本自动按内容哈希生成；关于页与诊断包导出')
               .fontSize(11)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .margin({ top: 4 })
 
             Text('第三方组件：Mono、SDL2、FNA、FNA3D、FAudio、MojoShader、theorafile、FFmpeg、zlib、Mono.Cecil、Newtonsoft.Json 等，许可与源码来源见仓库 THIRD-PARTY-NOTICES.md 与 LICENSES/。')
               .fontSize(11)
-              .fontColor('#8FA3C4')
+              .fontColor($r('app.color.text_muted'))
               .margin({ top: 10 })
+
+            Row() {
+              Text('外观')
+                .fontSize(13)
+                .fontColor($r('app.color.text_soft'))
+              Blank()
+              Button(this.themeLabel() + ' ›')
+                .fontSize(13)
+                .height(34)
+                .backgroundColor($r('app.color.bg_input'))
+                .accessibilityText('外观主题：' + this.themeLabel() + '，点击切换')
+                .onClick(() => this.cycleTheme())
+            }
+            .width('100%')
+            .margin({ top: 16 })
 
             Row() {
               Button(this.diagExporting ? '正在导出…' : '导出诊断')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(14)
-                .backgroundColor('#25324B')
+                .backgroundColor($r('app.color.bg_input'))
                 .enabled(!this.diagExporting)
                 .onClick(() => this.exportDiagnostics())
               Button('关闭')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(14)
-                .backgroundColor('#2F6FED')
+                .backgroundColor($r('app.color.accent'))
                 .margin({ left: 12 })
                 .onClick(() => this.showAbout = false)
             }
@@ -2035,12 +2143,12 @@ struct Index {
           .constraintSize({ maxWidth: 560 })
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .zIndex(40)
@@ -2053,22 +2161,22 @@ struct Index {
             Text('卸载游戏')
               .fontSize(19)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F2F6FC')
+              .fontColor($r('app.color.text_primary'))
             Text(`${this.pendingUninstall.title}（${this.pendingUninstall.productId}）`)
               .fontSize(14)
-              .fontColor('#C7D5EC')
+              .fontColor($r('app.color.text_soft'))
               .margin({ top: 12 })
             Text(`将释放约 ${WprCore.formatBytes(WprCore.dirSize(this.pendingUninstall.installDir))} 空间`)
               .fontSize(12)
-              .fontColor('#9DB0D0')
+              .fontColor($r('app.color.text_secondary'))
               .margin({ top: 6 })
             Row() {
               Text(this.uninstallDeleteSave ? '☑' : '☐')
                 .fontSize(18)
-                .fontColor(this.uninstallDeleteSave ? '#F0A0AE' : '#8FA3C4')
+                .fontColor(this.uninstallDeleteSave ? $r('app.color.danger_soft') : $r('app.color.text_muted'))
               Text('同时删除存档与成就')
                 .fontSize(13)
-                .fontColor('#C7D5EC')
+                .fontColor($r('app.color.text_soft'))
                 .margin({ left: 8 })
             }
             .margin({ top: 16 })
@@ -2077,12 +2185,12 @@ struct Index {
               Button('取消')
                 .layoutWeight(1)
                 .height(40)
-                .backgroundColor('#334155')
+                .backgroundColor($r('app.color.bg_button'))
                 .onClick(() => { this.pendingUninstall = null; })
               Button('卸载')
                 .layoutWeight(1)
                 .height(40)
-                .backgroundColor('#B83A4B')
+                .backgroundColor($r('app.color.danger_deep'))
                 .margin({ left: 12 })
                 .onClick(() => {
                   const app = this.pendingUninstall;
@@ -2096,12 +2204,12 @@ struct Index {
           .constraintSize({ maxWidth: 460 })
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .zIndex(40)
@@ -2113,15 +2221,15 @@ struct Index {
         Row() {
           Text(this.gameMenuVisible ? '收起' : '菜单')
             .fontSize(13)
-            .fontColor('#FFFFFF')
+            .fontColor($r('app.color.on_accent'))
             .fontWeight(FontWeight.Medium)
         }
         .width(64)
         .height(32)
         .justifyContent(FlexAlign.Center)
         .borderRadius(16)
-        .backgroundColor('#990F1829')
-        .border({ width: 1, color: '#44FFFFFF' })
+        .backgroundColor($r('app.color.toast_bg_soft'))
+        .border({ width: 1, color: $r('app.color.hairline_light') })
         .opacity(0.7)
         .position({ x: 12, y: 8 + this.topInset })
         .zIndex(22)
@@ -2138,36 +2246,36 @@ struct Index {
         Column() {
           Text('游戏菜单')
             .fontSize(13)
-            .fontColor('#9DB0D0')
+            .fontColor($r('app.color.text_secondary'))
             .margin({ bottom: 8 })
             .width('100%')
           Button('继续游戏')
             .width('100%')
             .height(38)
             .fontSize(14)
-            .backgroundColor('#2F6FED')
+            .backgroundColor($r('app.color.accent'))
             .onClick(() => { this.gameMenuVisible = false; })
           Row() {
             Text('音量')
               .fontSize(13)
-              .fontColor('#C7D5EC')
+              .fontColor($r('app.color.text_soft'))
               .layoutWeight(1)
             Button('－')
               .width(38)
               .height(34)
               .fontSize(15)
-              .backgroundColor('#334155')
+              .backgroundColor($r('app.color.bg_button'))
               .onClick(() => this.adjustVolume(-10))
             Text(this.volumePct + '%')
               .fontSize(13)
-              .fontColor('#E8EEF9')
+              .fontColor($r('app.color.text_strong'))
               .width(52)
               .textAlign(TextAlign.Center)
             Button('＋')
               .width(38)
               .height(34)
               .fontSize(15)
-              .backgroundColor('#334155')
+              .backgroundColor($r('app.color.bg_button'))
               .onClick(() => this.adjustVolume(10))
           }
           .width('100%')
@@ -2176,14 +2284,14 @@ struct Index {
             .width('100%')
             .height(38)
             .fontSize(14)
-            .backgroundColor('#25324B')
+            .backgroundColor($r('app.color.bg_input'))
             .margin({ top: 10 })
             .onClick(() => this.toggleFps())
           Button('退出游戏')
             .width('100%')
             .height(38)
             .fontSize(14)
-            .backgroundColor('#B83A4B')
+            .backgroundColor($r('app.color.danger_deep'))
             .margin({ top: 10 })
             .onClick(() => {
               this.gameMenuVisible = false;
@@ -2193,8 +2301,8 @@ struct Index {
         .width(240)
         .padding(14)
         .borderRadius(14)
-        .backgroundColor('#E60F1829')
-        .border({ width: 1, color: '#33FFFFFF' })
+        .backgroundColor($r('app.color.sheet_deep'))
+        .border({ width: 1, color: $r('app.color.hairline_soft') })
         .position({ x: 12, y: 48 + this.topInset })
         .zIndex(24)
       }
@@ -2204,10 +2312,10 @@ struct Index {
         Column() {
           Text(this.fpsText)
             .fontSize(13)
-            .fontColor('#FFD98A')
+            .fontColor($r('app.color.warn_strong'))
             .padding({ left: 10, right: 10, top: 4, bottom: 4 })
             .borderRadius(8)
-            .backgroundColor('#B30F1829')
+            .backgroundColor($r('app.color.toast_bg'))
         }
         .width('100%')
         .padding({ right: 16, top: 8 + this.topInset })
@@ -2223,11 +2331,11 @@ struct Index {
             Text(this.dialogReq!.title.length > 0 ? this.dialogReq!.title : (this.dialogReq!.kind === 'inputbox' ? '输入' : '提示'))
               .fontSize(19)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#F2F6FC')
+              .fontColor($r('app.color.text_primary'))
             if (this.dialogReq!.text.length > 0) {
               Text(this.dialogReq!.text)
                 .fontSize(14)
-                .fontColor('#C7D5EC')
+                .fontColor($r('app.color.text_soft'))
                 .lineHeight(22)
                 .margin({ top: 12 })
                 .width('100%')
@@ -2236,8 +2344,8 @@ struct Index {
               TextInput({ text: this.dialogInput })
                 .height(42)
                 .fontSize(15)
-                .backgroundColor('#111827')
-                .fontColor('#F2F6FC')
+                .backgroundColor($r('app.color.bg_page'))
+                .fontColor($r('app.color.text_primary'))
                 .margin({ top: 14 })
                 .onChange((v: string) => { this.dialogInput = v; })
             }
@@ -2247,7 +2355,7 @@ struct Index {
                   .layoutWeight(1)
                   .height(40)
                   .fontSize(14)
-                  .backgroundColor(idx === this.dialogPrimaryIndex() ? '#2F6FED' : '#334155')
+                  .backgroundColor(idx === this.dialogPrimaryIndex() ? $r('app.color.accent') : $r('app.color.bg_button'))
                   .onClick(() => this.respondDialog(idx))
               }, (label: string, idx: number) => label + '_' + idx)
             }
@@ -2258,12 +2366,12 @@ struct Index {
           .constraintSize({ maxWidth: 480 })
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .zIndex(35)
@@ -2277,15 +2385,15 @@ struct Index {
               Text('成就')
                 .fontSize(19)
                 .fontWeight(FontWeight.Bold)
-                .fontColor('#F2F6FC')
+                .fontColor($r('app.color.text_primary'))
               Blank()
-              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => { this.showAchievements = false; })
+              Text('×').fontSize(20).fontColor($r('app.color.text_muted')).onClick(() => { this.showAchievements = false; })
             }
             .width('100%')
             if (this.achGroups.length === 0) {
               Text('暂无成就数据。游戏解锁成就后会显示在这里。')
                 .fontSize(13)
-                .fontColor('#8FA3C4')
+                .fontColor($r('app.color.text_muted'))
                 .margin({ top: 18 })
                 .width('100%')
             } else {
@@ -2296,11 +2404,11 @@ struct Index {
                       Text(g.title)
                         .fontSize(15)
                         .fontWeight(FontWeight.Medium)
-                        .fontColor('#F2F6FC')
+                        .fontColor($r('app.color.text_primary'))
                         .layoutWeight(1)
                       Text(`已解锁 ${g.earned}/${g.total} · ${g.earnedScore}/${g.totalScore} G`)
                         .fontSize(12)
-                        .fontColor('#FFD98A')
+                        .fontColor($r('app.color.warn_strong'))
                     }
                     .width('100%')
                     .margin({ top: 14, bottom: 6 })
@@ -2312,26 +2420,26 @@ struct Index {
                             .margin({ right: 8 })
                           Text(it.name)
                             .fontSize(13)
-                            .fontColor(it.isEarned ? '#F2F6FC' : '#8FA3C4')
+                            .fontColor(it.isEarned ? $r('app.color.text_primary') : $r('app.color.text_muted'))
                             .layoutWeight(1)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                           Text(it.gamerScore + ' G')
                             .fontSize(12)
-                            .fontColor(it.isEarned ? '#FFD98A' : '#6B80A3')
+                            .fontColor(it.isEarned ? $r('app.color.warn_strong') : $r('app.color.text_faint'))
                         }
                         .width('100%')
                         if (it.description.length > 0) {
                           Text(it.description)
                             .fontSize(11)
-                            .fontColor('#8FA3C4')
+                            .fontColor($r('app.color.text_muted'))
                             .margin({ top: 2, left: 22 })
                             .width('100%')
                         }
                         if (it.isEarned && it.earnedTime.length > 0) {
                           Text('解锁于 ' + this.formatTime(it.earnedTime))
                             .fontSize(11)
-                            .fontColor('#6B80A3')
+                            .fontColor($r('app.color.text_faint'))
                             .margin({ top: 2, left: 22 })
                         }
                       }
@@ -2339,7 +2447,7 @@ struct Index {
                       .alignItems(HorizontalAlign.Start)
                       .padding({ left: 8, right: 8, top: 6, bottom: 6 })
                       .borderRadius(8)
-                      .backgroundColor('#162033')
+                      .backgroundColor($r('app.color.bg_deep'))
                       .margin({ bottom: 6 })
                     }, (it: AchievementItem) => g.productId + '_' + it.key + '_' + it.isEarned)
                   }, (g: AchievementGroup) => g.productId + '_' + g.earned + '_' + g.total)
@@ -2355,14 +2463,14 @@ struct Index {
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(13)
-                .backgroundColor(this.achClearArmed ? '#B83A4B' : '#25324B')
+                .backgroundColor(this.achClearArmed ? $r('app.color.danger_deep') : $r('app.color.bg_input'))
                 .enabled(this.achGroups.length > 0)
                 .onClick(() => this.clearAllAchievements())
               Button('关闭')
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(13)
-                .backgroundColor('#2F6FED')
+                .backgroundColor($r('app.color.accent'))
                 .margin({ left: 10 })
                 .onClick(() => { this.showAchievements = false; })
             }
@@ -2373,12 +2481,12 @@ struct Index {
           .constraintSize({ maxWidth: 560 })
           .padding(22)
           .borderRadius(16)
-          .backgroundColor('#1B2437')
-          .border({ width: 1, color: '#3A4C6D' })
+          .backgroundColor($r('app.color.bg_card'))
+          .border({ width: 1, color: $r('app.color.border_dialog') })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor('#99000000')
+        .backgroundColor($r('app.color.scrim'))
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
         .zIndex(40)
@@ -2391,10 +2499,10 @@ struct Index {
             Text('退出游戏')
               .fontSize(20)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
+              .fontColor($r('app.color.on_accent'))
             Text('退出后将返回游戏列表，已保存的进度与设置会保留。')
               .fontSize(13)
-              .fontColor('#B8C4D8')
+              .fontColor($r('app.color.text_alt'))
               .textAlign(TextAlign.Center)
               .margin({ top: 12, bottom: 24 })
             Row({ space: 16 }) {
@@ -2402,8 +2510,8 @@ struct Index {
                 .layoutWeight(1)
                 .height(42)
                 .fontSize(16)
-                .fontColor('#FFFFFF')
-                .backgroundColor('#3A6FF7')
+                .fontColor($r('app.color.on_accent'))
+                .backgroundColor($r('app.color.accent_bright'))
                 .onClick(() => {
                   this.exitConfirmVisible = false;
                 })
@@ -2411,8 +2519,8 @@ struct Index {
                 .layoutWeight(1)
                 .height(42)
                 .fontSize(16)
-                .fontColor('#FFFFFF')
-                .backgroundColor('#D94848')
+                .fontColor($r('app.color.on_accent'))
+                .backgroundColor($r('app.color.danger_solid'))
                 .onClick(() => {
                   this.confirmExitToLibrary();
                 })
@@ -2423,13 +2531,13 @@ struct Index {
           .constraintSize({ maxWidth: 420 })
           .padding(24)
           .borderRadius(16)
-          .backgroundColor('#F2162233')
+          .backgroundColor($r('app.color.sheet_bg'))
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .backgroundColor('#A6000000')
+        .backgroundColor($r('app.color.scrim_dark'))
         .zIndex(30)
       }
     }

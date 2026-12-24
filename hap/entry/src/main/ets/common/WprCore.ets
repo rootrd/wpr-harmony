@@ -744,6 +744,31 @@ export class WprCore {
 
   // ------------------------------------------------------- C8: achievements
 
+  // E2: persisted appearance preference ('system' | 'light' | 'dark')
+  static themePath(): string {
+    return WprCore.dataDir() + '/theme.txt';
+  }
+
+  static readTheme(): string {
+    try {
+      if (fileIo.accessSync(WprCore.themePath())) {
+        const v = fileIo.readTextSync(WprCore.themePath()).trim();
+        if (v === 'light' || v === 'dark') return v;
+      }
+    } catch (err) {
+      // fall back to system default
+    }
+    return 'system';
+  }
+
+  static writeTheme(mode: string): void {
+    try {
+      WprCore.writeTextAtomic(WprCore.themePath(), mode);
+    } catch (err) {
+      // ignore persistence failure; the in-memory choice still applies
+    }
+  }
+
   static achievementsPath(): string {
     return WprCore.dataDir() + '/Database/achievements.json';
   }

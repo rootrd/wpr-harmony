@@ -37,7 +37,7 @@
 | 成就中心 | 首页「成就」弹窗按游戏汇总已解锁/总数与 G 分，列出每个成就的名称、描述、G 分、解锁时间与状态；成就持久化在 `Database/achievements.json`，toast 排队展示；支持清除全部成就数据，卸载时可联动删除该游戏成就 |
 | WP 能力适配 | `VibrateController` 振动（写入通知流 → ArkUI `@ohos.vibrator`）；`Guide.BeginShowMessageBox` / `BeginShowKeyboardInput` / `MessageBox.Show` 经文件桥接到 ArkUI 覆盖对话框（游戏线程阻塞等待响应，带超时兜底）；`StorageDeviceSelector`、社交/商店入口、`DelayNotifications` 等为显式降级（返回默认值/空操作，不抛异常）；游戏线程固定 `CultureInfo.InvariantCulture` 解析数字与日期 |
 | 体验 | 游戏图标、运行状态文件（`runtime_status.txt`：`STARTING/RUNNING/EXITED/ERROR:分类提示`）、成就解锁 `notifications.jsonl` → ArkUI toast、错误分类提示、上次崩溃横幅与导出 |
-| 内置运行时 | 托管运行时（WPR 适配 DLL + Mono BCL/Facades，154+134 个文件，约 46 MB）随 HAP `rawfile/wpr_runtime` 内置；负载版本由内容哈希自动生成（`scripts/gen_payload_version.py`），首次启动或负载变化时异步解包到 `files/wpr/runtime` |
+| 内置运行时 | 托管运行时（WPR 适配 DLL + 裁剪后的 Mono BCL/Facades，176 个文件、约 20.8 MB）随 HAP `rawfile/wpr_runtime` 内置（`scripts/payload/prune_runtime.py` 白名单裁剪，签名 HAP 约 32 MB）；负载版本由内容哈希 + 解包布局版本自动生成（`scripts/gen_payload_version.py`），首次启动或负载变化时先清理旧副本再异步解包到 `files/wpr/runtime` |
 
 ## 目录结构
 
@@ -61,7 +61,7 @@ native/wpr_conv.c             libwprconv.so 源码（FFmpeg WMA→OGG）
 native/relink-ffmpeg.sh       FFmpeg LGPL 合规重链接脚本（重建 libwprconv.so）
 testgame/                自建 XNA 冒烟测试游戏源码
 tests/unit/              主机单测（XAP 校验夹具 + ZIP 安全断言 + 结果比对）
-scripts/                 负载版本生成（gen_payload_version.py）、发版（release/）、设备冒烟（e2e/）、性能与长稳（perf/、soak/）
+scripts/                 负载版本生成（gen_payload_version.py）、负载裁剪（payload/）、发版（release/）、设备冒烟（e2e/）、性能与长稳（perf/、soak/）
 docs/                    架构、错误码、排障、兼容性矩阵、性能基线、Soak 报告、CHANGELOG、发版清单、截图
 .github/                 CI / Release workflows、Issue 模板、PR 模板
 THIRD-PARTY-NOTICES.md   第三方组件声明（组件/版本/来源/许可/修改点）
@@ -144,7 +144,7 @@ python scripts/release/bump_version.py --print    # 当前版本/versionCode
 
 ## 使用
 
-- 首次启动（或运行时负载更新后）在后台异步解包 `wpr_runtime`（287 个文件，4 路并发 I/O），首页立即可交互并显示「正在准备运行环境 x/287」进度；解包完成前「启动」按钮禁用。文件采用 `.tmp` 写入后原子改名、`.payload_version` 最后写入，中途退出或失败后下次启动自动重解；失败时首页显示具体原因并可点击「重试」。
+- 首次启动（或运行时负载更新后）在后台异步解包 `wpr_runtime`（176 个文件，4 路并发 I/O；负载版本变化时先清空旧运行时目录再解包），首页立即可交互并显示「正在准备运行环境 x/287」进度；解包完成前「启动」按钮禁用。文件采用 `.tmp` 写入后原子改名、`.payload_version` 最后写入，中途退出或失败后下次启动自动重解；失败时首页显示具体原因并可点击「重试」。
 - 音乐（WMA→OGG）在应用安装完成或空闲时于后台并发预转换（3 路并发），首页显示「正在预转换音乐 x/y」并可「取消」；单曲失败只影响该曲（备份 `.original` 后回退为静音 OGG，界面提示失败数），不会卡住游戏。启动游戏时若仍有未完成曲目，在游戏画面上方以透传触控的浮条显示转换进度（每曲加锁避免与后台任务重复转换，`.wpr_ogg_tmp` 原子改名）；全部转好后二次启动音乐转换零等待（实测点击启动到 `RUNNING` < 1 s）。
 
 1. 安装并启动应用，首页显示运行时就绪状态与应用列表。

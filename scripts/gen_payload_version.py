@@ -18,6 +18,14 @@ import hashlib
 import os
 import sys
 
+# Unpacker layout revision, mixed into the version hash. Bump it when the
+# extracted directory layout or payload pruning changes in a way that requires
+# devices to wipe the old extracted copy (RuntimeUnpacker removes stale files
+# whenever the version differs from the stamped one).
+#   1 = initial flat wpr_runtime layout
+#   2 = D5 pruned payload (stale-file cleanup on upgrade)
+PAYLOAD_LAYOUT = 2
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAYLOAD_DIR = os.path.join(ROOT, "hap", "entry", "src", "main", "resources", "rawfile", "wpr_runtime")
 OUT_FILE = os.path.join(ROOT, "hap", "entry", "src", "main", "ets", "service", "PayloadVersion.ets")
@@ -25,6 +33,7 @@ OUT_FILE = os.path.join(ROOT, "hap", "entry", "src", "main", "ets", "service", "
 
 def compute():
     h = hashlib.sha256()
+    h.update(("layout=%d\n" % PAYLOAD_LAYOUT).encode("ascii"))
     count = 0
     total_bytes = 0
     for base, dirs, files in os.walk(PAYLOAD_DIR):

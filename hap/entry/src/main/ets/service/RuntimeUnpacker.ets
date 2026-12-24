@@ -64,6 +64,15 @@ export class RuntimeUnpacker {
     } catch (err) {
       // stamp unreadable -> fall through to re-extract
     }
+    // Version changed or no stamp yet: wipe the previous extracted copy so
+    // files removed from the payload (D5 pruning / layout changes) do not
+    // linger on devices that upgrade in place.
+    RuntimeUnpacker.removeDir(dir);
+    try {
+      fs.mkdirSync(dir, true);
+    } catch (err) {
+      // exists
+    }
     RuntimeUnpacker.run();
   }
 
