@@ -25,7 +25,8 @@
 | 图形 | 自建 **SDL2 OHOS fork** + **FNA3D**（OpenGL ES 3.2 / MojoShader）：XNA `SpriteBatch`、RenderTarget、Surface、Shader |
 | 全屏等比缩放 | FNA3D `SwapBuffers` 按 XComponent surface 实际像素（`SDL_OHOS_GetSurfaceSize`）做 aspect-fit letterbox/pillarbox；SDL 层把触控坐标反变换回游戏逻辑窗口 |
 | 方向切换 | 宿主未提供方向回调时，WPR 调用 FNA `FNAPlatform.RequestOrientationChange(game, orientation)` 完成 SDK 等价的方向切换（翻转后缓冲尺寸 → 更新 `GameWindow.CurrentOrientation` → `Reset` → 触发 `OrientationChanged`），游戏据此切换界面横竖屏布局 |
-| 音频 | **FAudio** + **theorafile**；启动前用 `libwprconv.so`（极简 FFmpeg）把游戏 WMA 音乐就地转成 OGG |
+| 音频 | **FAudio** + **theorafile**；启动前用 `libwprconv.so`（极简 FFmpeg）把游戏 WMA 音乐就地转成 OGG；切后台挂起 OHOS AudioRenderer 释放焦点，来电/系统音频中断期间不抢音，回前台才恢复 |
+| 前后台生命周期 | `EntryAbility` 与页面可见性经 `AppStorage` 合并同步到 SDL：切后台停帧并暂停 FAudio、释放音频焦点；回前台恢复并调用 `game.ResetElapsedTime()` 避免首帧 dt 跳变；退出前先唤醒被暂停的游戏线程以兼容 A1 退出协议；被系统回收后重新进入不崩 |
 | 沙箱 | `IsolatedStorageFile` / `IsolatedStorageFileStream` 由 `WPR.WindowsCompability` 实现；`HOME`/`XDG_*` 指向应用沙箱 `files/wpr/` |
 | 体验 | 游戏图标、运行状态文件（`runtime_status.txt`：`STARTING/RUNNING/EXITED/ERROR:分类提示`）、成就解锁 `notifications.jsonl` → ArkUI toast、错误分类提示 |
 | 内置运行时 | 托管运行时（WPR 适配 DLL + Mono BCL/Facades，154+134 个文件，约 46 MB）随 HAP `rawfile/wpr_runtime` 内置，首次启动或 `RUNTIME_PAYLOAD_VERSION` 变化时解包到 `files/wpr/runtime` |
@@ -41,8 +42,8 @@ hap/                  HarmonyOS 工程（ArkTS + NAPI C++，API 26）
   build-profile.json5         已移除签名配置（signingConfigs: []），构建前请填回自己的签名
 managed/Core/            WPR 托管层适配源码（netstandard2.0：WPR.Launcher / WPR / XnaCompabilityPatch / GamerServices / …）
 managed/fna-src-patched/ 修改过的 FNA 源文件（FNAPlatform.cs, SDL2_FNAPlatform.cs）
-patches/fna-ohos.patch   FNA 相对上游的补丁（方向接口 + TitleContainer 大小写不敏感查找 + netstandard2.0 工程）
-patches/sdl2-ohos.patch  SDL2 OHOS fork 相对基线的补丁（surface 尺寸导出、触控反变换、窗口保持全屏、会话退出与资源释放）
+patches/fna-ohos.patch   FNA 相对上游的补丁（方向接口 + TitleContainer 大小写不敏感查找 + netstandard2.0 工程 + 前台恢复重置 elapsed time）
+patches/sdl2-ohos.patch  SDL2 OHOS fork 相对基线的补丁（surface 尺寸导出、触控反变换、窗口保持全屏、会话退出与资源释放、前后台停帧/恢复与音频焦点管理）
 patches/fna3d-ohos.patch FNA3D 相对上游的补丁（aspect-fit 呈现、faux backbuffer 尺寸变化重建）
 native/host/             libwprhost.so 宿主（Mono 嵌入 + SDL 线程 + WMA 预转换 + stdout 日志 tee）
 native/build-mono-ohos.sh     Mono 6.12 OHOS 交叉编译脚本
@@ -103,7 +104,7 @@ docs/screenshots/        真机截图
 - FNA3D / FAudio：在 Linux 构建机准备 OHOS NDK clang sysroot 与 SDL2 OHOS 头文件/库，FNA3D 源码应用 `patches/fna3d-ohos.patch` 后运行 `native/build-fna-ohos.sh`（按实际路径修改脚本内 `ROOT/SYSROOT`）。FNA3D 补丁在 aspect-fit 全屏呈现之外还包含会话退出保护：`ForceToMainThread` 使用带超时的信号量等待并在设备销毁/退出时立即返回，`FNA3D_OHOS_DrainCommands()` 在卸载子 AppDomain 前由宿主调用以唤醒所有阻塞的跨线程命令调用而不触碰已销毁的 GL 上下文，避免 `mono_domain_try_unload` 因游戏后台加载线程卡在 `SDL_SemWait` 而死等。同时保留 `renderer`/`device`/各 dispose 锁不在退出时释放（并令 `AddDispose*` 在设备销毁后直接返回），避免 Mono `Finalizer` 线程在域卸载阶段运行迟到析构器时锁已释放互斥量导致 `mono_domain_finalize` 永久死锁；宿主退出期未处理异常钩子对后台收尾异常仅终止当前线程（`mono_thread_exit`）而不中止进程。
 - Mono：`native/build-mono-ohos.sh`（Mono 6.12 源码 + syroot；注意 OHOS musl 加载器要求库同时带 `DT_GNU_HASH` 与 `DT_HASH`，链接需 `-Wl,-z,max-page-size=4096`，SONAME 需为 `libmonosgen-2.0.so` 而不是 `.so.1`）。
 - FNA：在 `managed/fna-src-patched/` 的基础上应用 `patches/fna-ohos.patch`（或直接取上游 FNA 源码打补丁），`dotnet build FNA.Core.csproj -c Release`（netstandard2.0）。
-- SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建（`patch -p1 < sdl2-ohos.patch`）。补丁额外实现非阻塞 `nativeRequestQuit`/`nativeRunningThreads`/`nativeReleaseSession` 会话收尾协议、常驻宿主库句柄（避免每局 `dlclose` 使根域与回调失效）以及 surface/插件内存正确释放。
+- SDL2：以 OHOS SDL2 fork 源码为基线应用 `patches/sdl2-ohos.patch` 后按其 CMake 流程构建（`patch -p1 < sdl2-ohos.patch`）。补丁额外实现非阻塞 `nativeRequestQuit`/`nativeRunningThreads`/`nativeReleaseSession` 会话收尾协议、常驻宿主库句柄（避免每局 `dlclose` 使根域与回调失效）、surface/插件内存正确释放，以及前后台暂停/恢复信号量、`OHOSAUDIO_PagePause/Resume` 音频焦点挂起与系统中断协同。
 - WPR 托管层：`dotnet build managed/Core/WPR.Launcher/WPR.Launcher.csproj -c Release`（netstandard2.0）。
 
 ### 运行时负载来源
