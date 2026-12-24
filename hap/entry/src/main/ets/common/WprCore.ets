@@ -73,6 +73,24 @@ export interface LaunchResult {
   runtime?: RuntimeReport;
 }
 
+export interface WmaConvertErrorItem {
+  file: string;
+  code: number;
+}
+
+export interface WmaConvertStatus {
+  running: boolean;
+  mode?: string;
+  installDir?: string;
+  total: number;
+  done: number;
+  ok: number;
+  failed: number;
+  cancelled?: boolean;
+  current?: string[];
+  errors?: WmaConvertErrorItem[];
+}
+
 export interface StatusError {
   code: string;
   message: string;
@@ -184,6 +202,44 @@ export class WprCore {
 
   static runtimeStatusPath(): string {
     return WprCore.dataDir() + '/runtime_status.txt';
+  }
+
+  static wmaProgressPath(): string {
+    return WprCore.dataDir() + '/wma_convert.json';
+  }
+
+  static countPendingWma(installDir: string): number {
+    try {
+      return parseInt(wprCore.countPendingWma(installDir), 10) || 0;
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  static startWmaConvert(installDir: string): WmaConvertStatus {
+    return JSON.parse(wprCore.startWmaConvert(installDir, WprCore.wmaProgressPath())) as WmaConvertStatus;
+  }
+
+  static cancelWmaConvert(): WmaConvertStatus {
+    return JSON.parse(wprCore.cancelWmaConvert()) as WmaConvertStatus;
+  }
+
+  static getWmaConvertState(): WmaConvertStatus {
+    return JSON.parse(wprCore.getWmaConvertState()) as WmaConvertStatus;
+  }
+
+  // Reads progress written by either background preconvert (libentry) or
+  // launch-time remaining conversion (libwprhost).
+  static readWmaConvertProgress(): WmaConvertStatus | null {
+    try {
+      const p = WprCore.wmaProgressPath();
+      if (!fileIo.accessSync(p)) return null;
+      const raw = fileIo.readTextSync(p);
+      if (raw.length === 0) return null;
+      return JSON.parse(raw) as WmaConvertStatus;
+    } catch (err) {
+      return null;
+    }
   }
 
   static crashLogPath(): string {

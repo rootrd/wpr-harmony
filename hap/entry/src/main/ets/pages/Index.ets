@@ -1,7 +1,7 @@
 import promptAction from '@ohos.promptAction';
 import {
   WprCore, InstalledApp, Manifest, ParseResult, InstallResult, InstallState,
-  RuntimeReport, LaunchResult
+  RuntimeReport, LaunchResult, WmaConvertStatus
 } from '../common/WprCore';
 import common from '@ohos.app.ability.common';
 import fileIo from '@ohos.file.fs';
@@ -54,6 +54,13 @@ struct Index {
   @StorageLink('rtUnpackDone') private rtUnpackDone: number = 0;
   @StorageLink('rtUnpackTotal') private rtUnpackTotal: number = 287;
   @StorageLink('rtUnpackError') private rtUnpackError: string = '';
+  @State private wmaBanner: string = '';
+  @State private wmaCancelable: boolean = false;
+  @State private launchMusicText: string = '';
+  private wmaTimer: number = -1;
+  private idlePreTimer: number = -1;
+  private wmaCancelledByUser: boolean = false;
+  private launchFailNotified: boolean = false;
   private sdlWindowId: number = 0;
   private installTimer: number = -1;
   private gameTimer: number = -1;
@@ -71,6 +78,7 @@ struct Index {
       this.crashText = crash;
       this.crashBanner = this.crashHeadline(crash);
     }
+    this.scheduleIdlePreconvert(1200);
   }
 
   // Builds a one-line summary from crash.log (native signal block or managed exception).
@@ -101,6 +109,93 @@ struct Index {
   private onRtUnpackChange(): void {
     if (this.rtUnpackState === 'ready') {
       this.refreshRuntime();
+      this.scheduleIdlePreconvert(1500);
+    }
+  }
+
+  // B4: idle-time WMA pre-conversion. Runs 3 concurrent native transcoders in the
+  // background after install or while idle; cancellable and chained per app until
+  // every installed game has zero pending songs (already-converted tracks are skipped).
+  private scheduleIdlePreconvert(delayMs: number): void {
+    if (this.idlePreTimer >= 0) {
+      clearTimeout(this.idlePreTimer);
+      this.idlePreTimer = -1;
+    }
+    this.idlePreTimer = setTimeout(() => {
+      this.idlePreTimer = -1;
+      this.startNextIdlePreconvert();
+    }, delayMs);
+  }
+
+  private startNextIdlePreconvert(): void {
+    if (this.sdlActive || this.installing || this.rtUnpackState !== 'ready' || this.wmaCancelable) return;
+    for (const app of this.apps) {
+      if (app.wmaCount > 0 && WprCore.countPendingWma(app.installDir) > 0) {
+        try {
+          const st: WmaConvertStatus = WprCore.startWmaConvert(app.installDir);
+          if (st.running) {
+            this.wmaCancelledByUser = false;
+            this.wmaCancelable = true;
+            this.wmaBanner = '正在预转换音乐 0/' + st.total;
+            this.startWmaTimer();
+          }
+        } catch (err) {
+          // non-fatal: launch-time conversion remains as fallback
+        }
+        return;
+      }
+    }
+    this.wmaBanner = '';
+    this.wmaCancelable = false;
+  }
+
+  private startWmaTimer(): void {
+    if (this.wmaTimer >= 0) clearInterval(this.wmaTimer);
+    this.wmaTimer = setInterval(() => this.pollWmaProgress(), 300);
+  }
+
+  private pollWmaProgress(): void {
+    if (this.sdlActive) {
+      if (this.wmaTimer >= 0) clearInterval(this.wmaTimer);
+      this.wmaTimer = -1;
+      this.wmaBanner = '';
+      this.wmaCancelable = false;
+      return;
+    }
+    let st: WmaConvertStatus;
+    try {
+      st = WprCore.getWmaConvertState();
+    } catch (err) {
+      return;
+    }
+    if (st.running) {
+      const cur = st.current && st.current.length > 0 ? ' · ' + st.current[0] : '';
+      this.wmaBanner = '正在预转换音乐 ' + st.done + '/' + st.total + cur;
+      return;
+    }
+    if (this.wmaTimer >= 0) clearInterval(this.wmaTimer);
+    this.wmaTimer = -1;
+    this.wmaCancelable = false;
+    this.wmaBanner = '';
+    if (this.wmaCancelledByUser) {
+      this.wmaCancelledByUser = false;
+      this.message = '已取消音乐预转换（已转换部分保留，未转曲目将在下次空闲或启动时继续）';
+      return;
+    }
+    if (st.failed > 0) {
+      this.message = '音乐预转换完成：成功 ' + st.ok + ' 首，' + st.failed + ' 首转换失败已回退静音';
+    }
+    this.scheduleIdlePreconvert(800);
+  }
+
+  private cancelWmaPre(): void {
+    if (!this.wmaCancelable) return;
+    this.wmaCancelledByUser = true;
+    try {
+      WprCore.cancelWmaConvert();
+      this.wmaBanner = '正在停止音乐预转换（当前曲目完成后停止）…';
+    } catch (err) {
+      // ignore
     }
   }
 
@@ -225,6 +320,7 @@ struct Index {
     WprCore.saveApps(next);
     this.message = `已安装 ${entry.title}（${extracted} 个文件${wmaCount > 0 ? '，' + wmaCount + ' 个 WMA' : ''}）`;
     this.loadIcon(entry);
+    if (wmaCount > 0) this.scheduleIdlePreconvert(600);
   }
 
   private uninstall(app: InstalledApp): void {
@@ -361,6 +457,20 @@ struct Index {
       this.message = '游戏已退出';
       return;
     }
+    const mp = WprCore.readWmaConvertProgress();
+    if (mp && mp.mode === 'launch') {
+      if (mp.running) {
+        this.launchMusicText = '正在转换剩余音乐 ' + mp.done + '/' + mp.total + '（仅首次启动）';
+      } else {
+        this.launchMusicText = '';
+        if (mp.failed > 0 && !this.launchFailNotified) {
+          this.launchFailNotified = true;
+          this.message = '有 ' + mp.failed + ' 首曲目转换失败，已回退静音播放';
+        }
+      }
+    } else if (this.launchMusicText.length > 0) {
+      this.launchMusicText = '';
+    }
     this.pollNotifications();
   }
 
@@ -413,7 +523,9 @@ struct Index {
     this.achQueue = [];
     this.sdlActive = false;
     this.rootNodeController = null;
+    this.launchMusicText = '';
     this.refreshRuntime();
+    this.scheduleIdlePreconvert(2500);
   }
 
   private startSdlSession(entryFn: string): boolean {
@@ -503,6 +615,15 @@ struct Index {
         };
         return;
       }
+      // Hand off to launch-time conversion for any remaining tracks; per-song locks
+      // make cancelling pre-conversion safe without blocking the UI thread.
+      try {
+        if (WprCore.getWmaConvertState().running) WprCore.cancelWmaConvert();
+      } catch (err) {
+        // ignore
+      }
+      this.launchFailNotified = false;
+      this.launchMusicText = '';
       WprCore.writeLaunchConfig(app, asmFile);
       this.showLaunchInfo = null;
       this.resetLaunchState();
@@ -627,6 +748,30 @@ struct Index {
           .padding({ left: 14, right: 14, top: 8, bottom: 8 })
           .borderRadius(10)
           .backgroundColor('#1E2E4A')
+          .margin({ bottom: 10 })
+        }
+
+        // Background WMA pre-conversion progress (B4)
+        if (this.wmaBanner.length > 0) {
+          Row() {
+            Text(this.wmaBanner)
+              .fontSize(12)
+              .fontColor('#B8D0FF')
+              .layoutWeight(1)
+              .maxLines(2)
+            if (this.wmaCancelable) {
+              Button('取消')
+                .fontSize(12)
+                .height(30)
+                .backgroundColor('#334155')
+                .margin({ left: 8 })
+                .onClick(() => this.cancelWmaPre())
+            }
+          }
+          .width('100%')
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .borderRadius(10)
+          .backgroundColor('#1B2A44')
           .margin({ bottom: 10 })
         }
 
@@ -997,6 +1142,29 @@ struct Index {
         NodeContainer(this.rootNodeController)
           .width('100%')
           .height('100%')
+      }
+
+      // Launch-time remaining WMA conversion progress (above SDL surface, pass-through touch)
+      if (this.sdlActive && this.launchMusicText.length > 0) {
+        Column() {
+          Row() {
+            LoadingProgress()
+              .width(20)
+              .height(20)
+              .color('#9DC0FF')
+            Text(this.launchMusicText)
+              .fontSize(13)
+              .fontColor('#E8EEF9')
+              .margin({ left: 10 })
+          }
+          .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+          .borderRadius(10)
+          .backgroundColor('#D9162136')
+        }
+        .width('100%')
+        .padding({ top: 48 })
+        .alignItems(HorizontalAlign.Center)
+        .hitTestBehavior(HitTestMode.Transparent)
       }
 
       // Achievement unlock toast (drawn above the SDL surface)

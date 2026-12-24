@@ -4,6 +4,7 @@
 // and the launch ABI contract for a future OHOS Mono/FNA runtime host.
 
 #include "zip_reader.h"
+#include "wma_convert_common.h"
 
 #include <node_api.h>
 #include <hilog/log.h>
@@ -32,6 +33,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <atomic>
+#include <chrono>
 #include <vector>
 
 #undef LOG_DOMAIN
@@ -831,6 +834,157 @@ static napi_value ScanWma(napi_env env, napi_callback_info info) {
   return ReturnJson(env, out);
 }
 
+// ---------------------------------------------------------------------------
+// B4: background WMA -> OGG pre-conversion (3 workers, per-song O_EXCL lock,
+// atomic rename, per-track silent OGG fallback, cancellable between tracks).
+// Progress is exposed via getWmaConvertState() and mirrored atomically to
+// wma_convert.json so both libentry (preconvert) and libwprhost (launch) share UI progress.
+struct WmaPreJob {
+  std::mutex mu;
+  bool running = false;
+  bool cancelled = false;
+  std::string installDir;
+  std::string progressPath;
+  int total = 0;
+  int done = 0;
+  int okCount = 0;
+  int failed = 0;
+  std::vector<std::string> current;
+  std::vector<std::pair<std::string, int>> errors;
+  std::chrono::steady_clock::time_point lastWrite;
+};
+
+static WmaPreJob gWmaPre;
+
+static void WriteWmaPreProgressLocked(bool force) {
+  if (gWmaPre.progressPath.empty()) return;
+  auto now = std::chrono::steady_clock::now();
+  if (!force && gWmaPre.done < gWmaPre.total &&
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - gWmaPre.lastWrite).count() < 150) {
+    return;
+  }
+  gWmaPre.lastWrite = now;
+  std::string json = wprconv::BuildProgressJson(gWmaPre.running, "pre", gWmaPre.installDir,
+      gWmaPre.total, gWmaPre.done, gWmaPre.okCount, gWmaPre.failed, gWmaPre.cancelled,
+      gWmaPre.current, gWmaPre.errors);
+  wprconv::WriteProgressAtomic(gWmaPre.progressPath, json);
+}
+
+static std::string WmaPreStateJson() {
+  std::lock_guard<std::mutex> lock(gWmaPre.mu);
+  return wprconv::BuildProgressJson(gWmaPre.running, "pre", gWmaPre.installDir,
+      gWmaPre.total, gWmaPre.done, gWmaPre.okCount, gWmaPre.failed, gWmaPre.cancelled,
+      gWmaPre.current, gWmaPre.errors);
+}
+
+static std::vector<std::string> CollectPendingSongs(const std::string &installDir) {
+  std::vector<std::string> all, pending;
+  wprconv::CollectSongWma(installDir, all);
+  for (const auto &f : all) {
+    if (!wprconv::IsOggFile(f)) pending.push_back(f);
+  }
+  return pending;
+}
+
+static napi_value StartWmaConvert(napi_env env, napi_callback_info info) {
+  std::string installDir = GetStringArg(env, info, 0);
+  std::string progressPath = GetStringArg(env, info, 1);
+  {
+    std::lock_guard<std::mutex> lock(gWmaPre.mu);
+    if (gWmaPre.running) {
+      return ReturnJson(env, wprconv::BuildProgressJson(true, "pre", gWmaPre.installDir,
+          gWmaPre.total, gWmaPre.done, gWmaPre.okCount, gWmaPre.failed, false,
+          gWmaPre.current, gWmaPre.errors));
+    }
+  }
+  std::vector<std::string> pending = CollectPendingSongs(installDir);
+  {
+    std::lock_guard<std::mutex> lock(gWmaPre.mu);
+    gWmaPre.running = !pending.empty();
+    gWmaPre.cancelled = false;
+    gWmaPre.installDir = installDir;
+    gWmaPre.progressPath = progressPath;
+    gWmaPre.total = static_cast<int>(pending.size());
+    gWmaPre.done = 0;
+    gWmaPre.okCount = 0;
+    gWmaPre.failed = 0;
+    gWmaPre.current.clear();
+    gWmaPre.errors.clear();
+    WriteWmaPreProgressLocked(true);
+  }
+  if (!pending.empty()) {
+    std::thread([pending, installDir, progressPath]() {
+      std::atomic<size_t> next(0);
+      int nWorkers = static_cast<int>(pending.size()) < 3 ? static_cast<int>(pending.size()) : 3;
+      std::vector<std::thread> pool;
+      for (int w = 0; w < nWorkers; ++w) {
+        pool.emplace_back([&, pending, installDir, progressPath]() {
+          for (;;) {
+            {
+              std::lock_guard<std::mutex> lock(gWmaPre.mu);
+              if (gWmaPre.cancelled) return;
+            }
+            size_t idx = next.fetch_add(1);
+            if (idx >= pending.size()) return;
+            const std::string file = pending[idx];
+            {
+              std::lock_guard<std::mutex> lock(gWmaPre.mu);
+              gWmaPre.current.push_back(file);
+            }
+            int r = wprconv::ConvertOneSong(file);
+            {
+              std::lock_guard<std::mutex> lock(gWmaPre.mu);
+              for (auto it = gWmaPre.current.begin(); it != gWmaPre.current.end(); ++it) {
+                if (*it == file) { gWmaPre.current.erase(it); break; }
+              }
+              gWmaPre.done++;
+              if (r == 1) {
+                gWmaPre.okCount++;
+              } else if (r < 0) {
+                gWmaPre.failed++;
+                gWmaPre.errors.push_back({file, r});
+                OH_LOG_ERROR(LOG_APP, "WprAudio: preconvert failed %{public}s code=%{public}d (silent fallback)",
+                             file.c_str(), r);
+              }
+              WriteWmaPreProgressLocked(false);
+            }
+          }
+        });
+      }
+      for (auto &t : pool) t.join();
+      {
+        std::lock_guard<std::mutex> lock(gWmaPre.mu);
+        gWmaPre.running = false;
+        WriteWmaPreProgressLocked(true);
+      }
+      OH_LOG_INFO(LOG_APP, "WprAudio: preconvert finished dir=%{public}s", installDir.c_str());
+    }).detach();
+  }
+  (void)progressPath;
+  return ReturnJson(env, WmaPreStateJson());
+}
+
+static napi_value CancelWmaConvert(napi_env env, napi_callback_info info) {
+  (void)info;
+  {
+    std::lock_guard<std::mutex> lock(gWmaPre.mu);
+    if (gWmaPre.running) gWmaPre.cancelled = true;
+    WriteWmaPreProgressLocked(true);
+  }
+  return ReturnJson(env, WmaPreStateJson());
+}
+
+static napi_value GetWmaConvertState(napi_env env, napi_callback_info info) {
+  (void)info;
+  return ReturnJson(env, WmaPreStateJson());
+}
+
+static napi_value CountPendingWma(napi_env env, napi_callback_info info) {
+  std::string installDir = GetStringArg(env, info, 0);
+  std::vector<std::string> pending = CollectPendingSongs(installDir);
+  return ReturnJson(env, std::to_string(pending.size()));
+}
+
 static napi_value CheckRuntime(napi_env env, napi_callback_info info) {
   std::string runtimeDir = GetStringArg(env, info, 0);
   return ReturnJson(env, RuntimeJson(CheckRuntime(runtimeDir)));
@@ -875,6 +1029,10 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"scanWma", ScanWma},
       {"checkRuntime", CheckRuntime},
       {"launchApp", LaunchApp},
+      {"startWmaConvert", StartWmaConvert},
+      {"cancelWmaConvert", CancelWmaConvert},
+      {"getWmaConvertState", GetWmaConvertState},
+      {"countPendingWma", CountPendingWma},
   };
   for (const auto &d : defs) {
     napi_value func;

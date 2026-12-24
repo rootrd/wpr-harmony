@@ -60,3 +60,7 @@ export function getInstallState(): string;
 export function scanWma(rootDir: string): string;
 export function checkRuntime(runtimeDir: string): string;
 export function launchApp(installDir: string, entryPoint: string, runtimeDir: string): string;
+export function startWmaConvert(installDir: string, progressPath: string): string;
+export function cancelWmaConvert(): string;
+export function getWmaConvertState(): string;
+export function countPendingWma(installDir: string): string;

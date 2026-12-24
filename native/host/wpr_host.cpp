@@ -35,6 +35,9 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include "wma_convert_common.h"
 
 #undef LOG_DOMAIN
 #undef LOG_TAG
@@ -510,72 +513,95 @@ static void WriteStatusFile(const std::string &dataRoot, const std::string &text
   rename(tmp.c_str(), path.c_str());
 }
 
-// Convert WMA songs (ASF) to OGG Vorbis in place (keeping the .wma file name), mirroring
-// WPR's AudioCompabilityConverter: only files that have a sibling .xnb Song asset are touched.
-static bool CopyFileRaw(const std::string &src, const std::string &dst) {
-  FILE *in = fopen(src.c_str(), "rb");
-  if (!in) return false;
-  FILE *out = fopen(dst.c_str(), "wb");
-  if (!out) { fclose(in); return false; }
-  char buf[65536];
-  size_t n;
-  bool ok = true;
-  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-    if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+// Convert remaining WMA songs (ASF) to OGG Vorbis in place (keeping .wma names),
+// mirroring WPR's AudioCompabilityConverter. Already-converted tracks (OggS magic)
+// cost one 4-byte read each and return immediately (zero wait on second launch).
+// Remaining tracks convert in parallel (up to 3 threads) with per-song O_EXCL locks
+// shared with background pre-conversion, atomic .wpr_ogg_tmp rename, and per-track
+// silent OGG fallback on failure. Progress is published to <dataRoot>/wma_convert.json
+// (mode="launch") for the in-game progress overlay.
+static void ConvertWmaInDir(const std::string &dir, const std::string &dataRoot) {
+  std::vector<std::string> all, pending;
+  wprconv::CollectSongWma(dir, all);
+  for (const auto &f : all) {
+    if (!wprconv::IsOggFile(f)) pending.push_back(f);
   }
-  fclose(in);
-  if (fclose(out) != 0) ok = false;
-  if (!ok) unlink(dst.c_str());
-  return ok;
-}
+  if (pending.empty()) {
+    if (!all.empty()) {
+      OH_LOG_INFO(LOG_APP, "WprAudio: %{public}d tracks already converted, skip", (int)all.size());
+    }
+    return;
+  }
+  const std::string progressPath = dataRoot + "/wma_convert.json";
+  const int total = static_cast<int>(pending.size());
+  struct Shared {
+    std::mutex mu;
+    int done = 0, ok = 0, failed = 0;
+    bool finished = false;
+    std::vector<std::string> current;
+    std::vector<std::pair<std::string, int>> errors;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now() - std::chrono::milliseconds(1000);
+  } sh;
+  auto writeProg = [&]() {
+    std::string json = wprconv::BuildProgressJson(!sh.finished, "launch", dir, total, sh.done,
+        sh.ok, sh.failed, false, sh.current, sh.errors);
+    wprconv::WriteProgressAtomic(progressPath, json);
+  };
+  writeProg();
 
-static void ConvertWmaInDir(const std::string &dir) {
-  static void *convLib = nullptr;
-  static int (*convFn)(const char *, const char *) = nullptr;
-  DIR *d = opendir(dir.c_str());
-  if (!d) return;
-  struct dirent *ent;
-  while ((ent = readdir(d)) != nullptr) {
-    std::string name = ent->d_name;
-    if (name == "." || name == "..") continue;
-    std::string full = dir + "/" + name;
-    struct stat st;
-    if (stat(full.c_str(), &st) != 0) continue;
-    if (S_ISDIR(st.st_mode)) {
-      ConvertWmaInDir(full);
-      continue;
+  if (wprconv::GetConvFn() == nullptr) {
+    OH_LOG_ERROR(LOG_APP, "WprAudio: libwprconv.so unavailable; tracks left untouched");
+  } else {
+    std::atomic<size_t> next(0);
+    int nWorkers = total < 3 ? total : 3;
+    std::vector<std::thread> pool;
+    for (int w = 0; w < nWorkers; ++w) {
+      pool.emplace_back([&]() {
+        for (;;) {
+          size_t idx = next.fetch_add(1);
+          if (idx >= pending.size()) return;
+          const std::string file = pending[idx];
+          {
+            std::lock_guard<std::mutex> lock(sh.mu);
+            sh.current.push_back(file);
+          }
+          int r = wprconv::ConvertOneSong(file);
+          bool force = false;
+          {
+            std::lock_guard<std::mutex> lock(sh.mu);
+            for (auto it = sh.current.begin(); it != sh.current.end(); ++it) {
+              if (*it == file) { sh.current.erase(it); break; }
+            }
+            sh.done++;
+            if (r == 1) sh.ok++;
+            else if (r < 0) {
+              sh.failed++;
+              sh.errors.push_back({file, r});
+              OH_LOG_ERROR(LOG_APP, "WprAudio: convert failed %{public}s (%{public}d), using silent fallback", file.c_str(), r);
+            } else if (r == 0) {
+              OH_LOG_INFO(LOG_APP, "WprAudio: converted %{public}s", wprconv::BaseNameOf(file).c_str());
+            }
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - sh.last).count() >= 150) {
+              sh.last = now;
+              force = true;
+            }
+          }
+          if (force) {
+            std::lock_guard<std::mutex> lock(sh.mu);
+            writeProg();
+          }
+        }
+      });
     }
-    std::string lower = name;
-    for (auto &c : lower) c = (char)tolower((unsigned char)c);
-    if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".wma") != 0) continue;
-    std::string base = full.substr(0, full.size() - 4);
-    if (access((full + ".xnb").c_str(), F_OK) != 0 && access((base + ".xnb").c_str(), F_OK) != 0) continue;
-    FILE *f = fopen(full.c_str(), "rb");
-    if (!f) continue;
-    char magic[4] = {0, 0, 0, 0};
-    size_t got = fread(magic, 1, 4, f);
-    fclose(f);
-    if (got == 4 && memcmp(magic, "OggS", 4) == 0) continue;  // already converted
-    if (!convLib) {
-      convLib = dlopen("libwprconv.so", RTLD_NOW | RTLD_LOCAL);
-      if (convLib) convFn = (int (*)(const char *, const char *))dlsym(convLib, "wpr_convert_wma_to_ogg");
-      if (!convFn) OH_LOG_ERROR(LOG_APP, "WprAudio: libwprconv.so unavailable: %{public}s", dlerror() ? dlerror() : "(null)");
-    }
-    if (!convFn) break;
-    if (access((full + ".original").c_str(), F_OK) != 0) {
-      CopyFileRaw(full, full + ".original");
-    }
-    std::string tmp = full + ".wpr_ogg_tmp";
-    OH_LOG_INFO(LOG_APP, "WprAudio: converting %{public}s", full.c_str());
-    int r = convFn(full.c_str(), tmp.c_str());
-    if (r == 0 && rename(tmp.c_str(), full.c_str()) == 0) {
-      OH_LOG_INFO(LOG_APP, "WprAudio: converted %{public}s", name.c_str());
-    } else {
-      unlink(tmp.c_str());
-      OH_LOG_ERROR(LOG_APP, "WprAudio: convert failed %{public}s (%{public}d)", name.c_str(), r);
-    }
+    for (auto &t : pool) t.join();
   }
-  closedir(d);
+  {
+    std::lock_guard<std::mutex> lock(sh.mu);
+    sh.finished = true;
+    writeProg();
+  }
+  OH_LOG_INFO(LOG_APP, "WprAudio: launch conversion done ok=%{public}d failed=%{public}d", sh.ok, sh.failed);
 }
 
 static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string &cfg) {
@@ -650,7 +676,7 @@ static int WprRunGameOnSdlThread(const std::string &dataRoot, const std::string 
     }
   }
   // WMA music -> OGG Vorbis (in place) before the game starts; skipped once already OggS.
-  ConvertWmaInDir(installDir);
+  ConvertWmaInDir(installDir, dataRoot);
 
   setenv("MONO_PATH", runtimeDir.c_str(), 1);
   mono_config_parse(nullptr);
