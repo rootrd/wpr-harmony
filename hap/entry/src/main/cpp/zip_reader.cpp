@@ -2,11 +2,49 @@
 
 #include <zlib.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <unistd.h>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <set>
 
 namespace wpr {
+
+// F2 limits: generous for real WP7/8 XAPs (max store package ~2 GB) but stop
+// zip bombs and pathological archives before any byte is written to disk.
+static const size_t kMaxEntries = 20000;
+static const uint64_t kMaxEntryBytes = 512ull * 1024ull * 1024ull;
+static const uint64_t kMaxTotalBytes = 2ull * 1024ull * 1024ull * 1024ull;
+static const uint64_t kMaxRatioCheckAbove = 1ull * 1024ull * 1024ull;
+static const uint64_t kMaxCompressionRatio = 200;
+
+static bool IsValidUtf8(const std::string &s) {
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t need = 0;
+    if (c < 0x80) need = 0;
+    else if ((c & 0xE0) == 0xC0) need = 1;
+    else if ((c & 0xF0) == 0xE0) need = 2;
+    else if ((c & 0xF8) == 0xF0) need = 3;
+    else return false;
+    if (i + need >= s.size() && need > 0) return false;
+    for (size_t k = 1; k <= need; ++k) {
+      unsigned char cc = static_cast<unsigned char>(s[i + k]);
+      if ((cc & 0xC0) != 0x80) return false;
+    }
+    i += need + 1;
+  }
+  return true;
+}
+
+static bool NameHasUnsafeChars(const std::string &s) {
+  for (unsigned char c : s) {
+    if (c < 0x20 || c == 0x7f) return true;
+  }
+  return false;
+}
 
 static uint16_t Rd16(const uint8_t *p) {
   return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -97,7 +135,9 @@ bool ReadEntry(FILE *fp, const ZipEntry &entry, std::string &out) {
         fread(&out[0], 1, entry.uncompressedSize, fp) != entry.uncompressedSize) {
       return false;
     }
-    return true;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, reinterpret_cast<const Bytef *>(out.data()), static_cast<uInt>(out.size()));
+    return static_cast<uint32_t>(crc) == entry.crc32;
   }
 
   std::vector<uint8_t> comp(entry.compressedSize);
@@ -124,6 +164,11 @@ bool ReadEntry(FILE *fp, const ZipEntry &entry, std::string &out) {
     if (out.size() > 256u * 1024u * 1024u) { ok = false; break; }
   }
   inflateEnd(&zs);
+  if (ok) {
+    uLong crc = crc32(0L, Z_NULL, 0);
+    crc = crc32(crc, reinterpret_cast<const Bytef *>(out.data()), static_cast<uInt>(out.size()));
+    if (static_cast<uint32_t>(crc) != entry.crc32) ok = false;
+  }
   return ok;
 }
 
@@ -162,6 +207,96 @@ static bool SafeRelativeName(const std::string &name, std::string &safe) {
   return true;
 }
 
+bool ValidateEntries(const std::vector<ZipEntry> &entries, std::string &reason) {
+  if (entries.size() > kMaxEntries) {
+    reason = "too many entries: " + std::to_string(entries.size()) + " (limit " + std::to_string(kMaxEntries) + ")";
+    return false;
+  }
+  uint64_t total = 0;
+  std::set<std::string> seen;
+  for (const auto &e : entries) {
+    if (e.name.empty()) {
+      reason = "empty entry name";
+      return false;
+    }
+    if (!IsValidUtf8(e.name) || NameHasUnsafeChars(e.name)) {
+      reason = "invalid entry name (bad UTF-8 or control characters)";
+      return false;
+    }
+    std::string safe;
+    if (!SafeRelativeName(e.name, safe)) {
+      reason = "unsafe entry path: " + e.name;
+      return false;
+    }
+    if (e.method != 0 && e.method != 8) {
+      reason = "unsupported compression method " + std::to_string(e.method) + ": " + e.name;
+      return false;
+    }
+    if (e.uncompressedSize > kMaxEntryBytes) {
+      reason = "entry too large: " + e.name;
+      return false;
+    }
+    total += e.uncompressedSize;
+    if (total > kMaxTotalBytes) {
+      reason = "total uncompressed size exceeds limit";
+      return false;
+    }
+    if (!e.isDir() && e.uncompressedSize > kMaxRatioCheckAbove) {
+      if (e.compressedSize == 0) {
+        reason = "suspicious compression ratio (zero compressed size): " + e.name;
+        return false;
+      }
+      if (static_cast<uint64_t>(e.uncompressedSize) >
+          static_cast<uint64_t>(e.compressedSize) * kMaxCompressionRatio) {
+        reason = "zip bomb suspected (compression ratio > 200:1): " + e.name;
+        return false;
+      }
+    }
+    // Duplicate or case-colliding names would let a later entry silently overwrite
+    // an earlier one (e.g. a patched DLL replacing the entry assembly).
+    std::string key = safe;
+    for (char &c : key) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c == '\\') c = '/';
+    }
+    if (e.isDir()) {
+      if (!key.empty() && key.back() != '/') key.push_back('/');
+    } else {
+      if (!seen.insert(key).second) {
+        reason = "duplicate entry name: " + e.name;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+uint64_t TotalUncompressedBytes(const std::vector<ZipEntry> &entries) {
+  uint64_t total = 0;
+  for (const auto &e : entries) total += e.uncompressedSize;
+  return total;
+}
+
+void RemoveTree(const std::string &dir) {
+  if (dir.empty()) return;
+  struct stat st;
+  if (lstat(dir.c_str(), &st) != 0) return;
+  if (!S_ISDIR(st.st_mode)) {
+    remove(dir.c_str());
+    return;
+  }
+  DIR *d = opendir(dir.c_str());
+  if (d) {
+    struct dirent *ent;
+    while ((ent = readdir(d)) != nullptr) {
+      if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+      RemoveTree(dir + "/" + ent->d_name);
+    }
+    closedir(d);
+  }
+  rmdir(dir.c_str());
+}
+
 struct ZipLocalData {
   uint32_t headerOffset = 0; // file offset of local file header
   long dataOffset = 0;       // file offset of entry payload
@@ -183,7 +318,8 @@ static bool ResolveLocalData(FILE *fp, const ZipEntry &entry, ZipLocalData &loc)
 
 // Streams one entry from the archive directly into destPath using 64 KB buffers.
 // Keeps peak memory at O(64 KB) instead of the full uncompressed entry size.
-static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::string &destPath) {
+static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::string &destPath,
+                               const std::function<bool()> &isCancelled) {
   ZipLocalData loc;
   if (!ResolveLocalData(fp, entry, loc)) return false;
 
@@ -192,16 +328,24 @@ static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::strin
 
   const size_t kChunk = 1 << 16;
   bool ok = true;
+  uLong crc = crc32(0L, Z_NULL, 0);
   if (entry.method == 0) {
+    if (entry.uncompressedSize > kMaxEntryBytes) {
+      fclose(out);
+      remove(destPath.c_str());
+      return false;
+    }
     std::vector<uint8_t> buf(kChunk);
     uint64_t remaining = entry.uncompressedSize;
     while (remaining > 0) {
+      if (isCancelled && isCancelled()) { ok = false; break; }
       size_t want = remaining < buf.size() ? static_cast<size_t>(remaining) : buf.size();
       if (fread(buf.data(), 1, want, fp) != want ||
           fwrite(buf.data(), 1, want, out) != want) {
         ok = false;
         break;
       }
+      crc = crc32(crc, buf.data(), static_cast<uInt>(want));
       remaining -= want;
     }
   } else {
@@ -219,6 +363,10 @@ static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::strin
     zs.next_in = Z_NULL;
     zs.avail_in = 0;
     for (;;) {
+      if (isCancelled && isCancelled()) {
+        ok = false;
+        break;
+      }
       if (zs.avail_in == 0 && compRemaining > 0) {
         size_t want = compRemaining < inBuf.size() ? static_cast<size_t>(compRemaining) : inBuf.size();
         if (fread(inBuf.data(), 1, want, fp) != want) {
@@ -238,9 +386,12 @@ static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::strin
           ok = false;
           break;
         }
+        crc = crc32(crc, outBuf.data(), static_cast<uInt>(produced));
         totalOut += produced;
-        // Guard against zip bombs (1 GiB per entry).
-        if (totalOut > 1024ull * 1024ull * 1024ull) {
+        // Guard against zip bombs: 512 MiB per entry, and stop if the stream
+        // produces far more than the central directory declared.
+        if (totalOut > kMaxEntryBytes ||
+            (entry.uncompressedSize > 0 && totalOut > static_cast<uint64_t>(entry.uncompressedSize) + 65536ull)) {
           ok = false;
           break;
         }
@@ -263,6 +414,7 @@ static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::strin
     if (!streamEnd) ok = false;
   }
 
+  if (ok && static_cast<uint32_t>(crc) != entry.crc32) ok = false;
   if (fclose(out) != 0) ok = false;
   if (!ok) remove(destPath.c_str());
   return ok;
@@ -270,7 +422,8 @@ static bool ExtractEntryToFile(FILE *fp, const ZipEntry &entry, const std::strin
 
 bool ExtractAll(FILE *fp, const std::vector<ZipEntry> &entries,
                 const std::string &destDir, int &extractedCount, int &skippedCount,
-                const std::function<void(int, int)> &progress) {
+                const std::function<void(int, int)> &progress,
+                const std::function<bool()> &isCancelled) {
   extractedCount = 0;
   skippedCount = 0;
   if (!fp) return false;
@@ -279,6 +432,7 @@ bool ExtractAll(FILE *fp, const std::vector<ZipEntry> &entries,
   int total = static_cast<int>(entries.size());
   int processed = 0;
   for (const auto &entry : entries) {
+    if (isCancelled && isCancelled()) return false;
     std::string rel;
     if (!SafeRelativeName(entry.name, rel)) {
       ++skippedCount;
@@ -302,7 +456,7 @@ bool ExtractAll(FILE *fp, const std::vector<ZipEntry> &entries,
         continue;
       }
     }
-    if (!ExtractEntryToFile(fp, entry, full)) ++skippedCount;
+    if (!ExtractEntryToFile(fp, entry, full, isCancelled)) ++skippedCount;
     else ++extractedCount;
     if (progress) progress(++processed, total);
   }

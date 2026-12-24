@@ -105,4 +105,37 @@ variant("no_entryasm.xap", app=APPM.replace(' EntryPointAssembly="Game1"', ""))
 variant("no_parts.xap", app=APPM.split("<Deployment.Parts>")[0] + "</Deployment>\n")
 variant("entry_not_listed.xap", app=APPM.replace('EntryPointAssembly="Game1"', 'EntryPointAssembly="MissingGame"'))
 variant("entry_file_missing.xap", drop=("Game1.dll",))
+
+# --- F2 security hardening fixtures ---
+# Path traversal / absolute path / duplicate / case-colliding / zip bomb / huge entry count.
+write("traversal.xap", BASE + [("../evil.txt", b"evil")])
+write("abs_path.xap", BASE + [("/etc/evil.txt", b"evil")])
+write("dup_names.xap", BASE + [("Game1.dll", b"MZ" + b"\x00" * 254)])
+write("case_collision.xap", BASE + [("game1.dll", b"MZ" + b"\x00" * 254)])
+write("zipbomb.xap", BASE + [("bomb.bin", b"\x00" * (2 * 1024 * 1024))])
+write("too_many.xap", BASE + [("pad/f%05d.txt" % i, b"x") for i in range(20005)])
+
+def raw_zip(entries):
+    """Builds a minimal stored ZIP manually so we can use arbitrary name bytes."""
+    import binascii, struct
+    out = bytearray(); central = bytearray()
+    for name, data in entries:
+        crc = binascii.crc32(data) & 0xffffffff
+        lh_off = len(out)
+        out += struct.pack("<IHHHHHIIIHH", 0x04034b50, 20, 0, 0, 0, 0, crc,
+                           len(data), len(data), len(name), 0) + name + data
+        central += struct.pack("<IHHHHHHIIIHHHHHII", 0x02014b50, 20, 20, 0, 0, 0, 0,
+                               crc, len(data), len(data), len(name), 0, 0, 0, 0, 0, lh_off) + name
+    cd_off = len(out)
+    out += central
+    out += struct.pack("<IHHHHIIH", 0x06054b50, 0, 0,
+                       len(entries), len(entries), len(central), cd_off, 0)
+    return bytes(out)
+
+bad = [(b"WMAppManifest.xml", WMAPP.encode("utf-8")),
+       (b"AppManifest.xaml", APPM.encode("utf-8")),
+       (b"Game1.dll", b"MZ" + b"\x00" * 254),
+       (b"Content/Content.dll", b"MZ" + b"\x00" * 126),
+       (b"bad\xff\xfe.txt", b"x")]
+open(os.path.join(OUT, "bad_utf8_name.xap"), "wb").write(raw_zip(bad))
 print("fixtures written to", OUT)

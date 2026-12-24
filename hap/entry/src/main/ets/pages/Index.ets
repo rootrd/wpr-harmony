@@ -15,7 +15,8 @@ import {
   notifySdlAboutToAppear, notifySdlPageShow, notifySdlPageHide,
   requestSdlQuit, sdlRunningThreads, releaseSdlSession
 } from '../service/SdlModule';
-import { RuntimeUnpacker } from '../service/RuntimeUnpacker';
+import { RuntimeUnpacker, RUNTIME_PAYLOAD_VERSION, RUNTIME_PAYLOAD_FILES } from '../service/RuntimeUnpacker';
+import { BUILD_VERSION, BUILD_VERSION_CODE, BUILD_GIT_COMMIT, BUILD_TIME } from '../common/BuildInfo';
 
 interface NotifPayload {
   type?: string;
@@ -56,8 +57,15 @@ struct Index {
   @StorageLink('wprLifecycleState') @Watch('onLifecycleChange') private lifecycleState: string = 'foreground';
   @StorageLink('rtUnpackState') @Watch('onRtUnpackChange') private rtUnpackState: string = 'checking';
   @StorageLink('rtUnpackDone') private rtUnpackDone: number = 0;
-  @StorageLink('rtUnpackTotal') private rtUnpackTotal: number = 287;
+  @StorageLink('rtUnpackTotal') private rtUnpackTotal: number = RUNTIME_PAYLOAD_FILES;
   @StorageLink('rtUnpackError') private rtUnpackError: string = '';
+  @State private showAbout: boolean = false;
+  @State private diagExporting: boolean = false;
+  @State private pendingUninstall: InstalledApp | null = null;
+  @State private uninstallDeleteSave: boolean = false;
+  @State private showStorage: boolean = false;
+  @State private storageText: string = '';
+  @State private installCancelling: boolean = false;
   @State private wmaBanner: string = '';
   @State private wmaCancelable: boolean = false;
   @State private launchMusicText: string = '';
@@ -259,6 +267,14 @@ struct Index {
 
   private async importXap(): Promise<void> {
     if (this.busy) return;
+    if (this.installing) {
+      this.message = '正在安装，请先等待完成或取消当前安装';
+      return;
+    }
+    if (this.sessionPhase !== 'idle' || this.sdlActive) {
+      this.message = '游戏正在运行或收尾中，请先退出游戏再导入';
+      return;
+    }
     this.busy = true;
     try {
       const path = await WprCore.pickXap();
@@ -280,6 +296,13 @@ struct Index {
     this.busy = false;
   }
 
+  private isInstalledProductId(pid: string): boolean {
+    for (const a of this.apps) {
+      if (a.productId === pid) return true;
+    }
+    return false;
+  }
+
   private phaseLabel(phase: string): string {
     if (phase === 'extract') return '正在解压游戏文件';
     if (phase === 'scan') return '正在扫描音频资源';
@@ -290,7 +313,19 @@ struct Index {
     if (!this.pending || this.installing) return;
     const m: Manifest = this.pending.manifest;
     const xapPath = this.pendingPath;
+    // B5: pre-flight free-space check (uncompressed payload + small margin).
+    const need = (this.pending.uncompressedBytes ?? 0) + 8 * 1024 * 1024;
+    const free = WprCore.freeBytes();
+    if (free >= 0 && need > free) {
+      this.message = '存储空间不足：需要约 ' + WprCore.formatBytes(need) + '，可用 ' + WprCore.formatBytes(free);
+      return;
+    }
     this.pending = null;
+    // B5: re-installing the same ProductID replaces the old directory cleanly.
+    const existing = this.apps.find((a: InstalledApp) => a.productId === m.productId);
+    if (existing) {
+      WprCore.removeRecursive(existing.installDir);
+    }
     let st: InstallState;
     try {
       st = WprCore.startInstall(xapPath, m.productId);
@@ -300,10 +335,12 @@ struct Index {
     }
     if (st.done && !st.ok) {
       const r = st.result;
-      this.message = '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
+      this.message = r?.code === 'E_INSTALL_CANCELLED' ? '已取消安装' :
+        '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
       return;
     }
     this.installing = true;
+    this.installCancelling = false;
     this.installCur = st.current;
     this.installTotal = st.total;
     this.installPhase = this.phaseLabel(st.phase);
@@ -313,6 +350,19 @@ struct Index {
     this.installTimer = setInterval(() => {
       this.pollInstall();
     }, 120);
+  }
+
+  // B5: cancel an in-flight install; the native worker stops between chunks and
+  // removes the partial directory, then state reports E_INSTALL_CANCELLED.
+  private cancelInstall(): void {
+    if (!this.installing || this.installCancelling) return;
+    this.installCancelling = true;
+    this.installPhase = '正在取消安装…';
+    try {
+      WprCore.cancelInstall();
+    } catch (err) {
+      // ignore
+    }
   }
 
   private pollInstall(): void {
@@ -333,9 +383,11 @@ struct Index {
       this.installTimer = -1;
     }
     this.installing = false;
+    this.installCancelling = false;
     const r = st.result;
     if (!st.ok || !r || !r.ok || !r.manifest) {
-      this.message = '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
+      this.message = r?.code === 'E_INSTALL_CANCELLED' ? '已取消安装' :
+        '安装失败: ' + WprCore.describeError(r?.code, r?.error ?? '未知错误');
       return;
     }
     this.finalizeInstall(r.manifest, r.extracted ?? 0, r.wmaCount ?? 0);
@@ -368,12 +420,36 @@ struct Index {
     if (wmaCount > 0) this.scheduleIdlePreconvert(600);
   }
 
-  private uninstall(app: InstalledApp): void {
+  // B6: uninstall requires a second confirmation and offers optional save removal.
+  private askUninstall(app: InstalledApp): void {
     if (this.sessionPhase !== 'idle' || this.sdlActive || this.safeRunningThreads() > 0) {
       this.message = '游戏正在运行或启动中，不能卸载（请先退出游戏）';
       return;
     }
+    this.uninstallDeleteSave = false;
+    this.pendingUninstall = app;
+  }
+
+  private uninstallSaveDir(app: InstalledApp): string {
+    return WprCore.dataDir() + '/IsolatedStore/' + app.productId;
+  }
+
+  private doUninstall(app: InstalledApp, deleteSave: boolean): void {
+    if (this.sessionPhase !== 'idle' || this.sdlActive || this.safeRunningThreads() > 0) {
+      this.message = '游戏正在运行或启动中，不能卸载（请先退出游戏）';
+      return;
+    }
+    this.pendingUninstall = null;
     WprCore.removeRecursive(app.installDir);
+    if (deleteSave) {
+      WprCore.removeRecursive(this.uninstallSaveDir(app));
+      try {
+        const ach = WprCore.dataDir() + '/achievements/' + app.productId + '.json';
+        if (fileIo.accessSync(ach)) fileIo.unlinkSync(ach);
+      } catch (err) {
+        // ignore
+      }
+    }
     const next = this.apps.filter((a: InstalledApp) => a.productId !== app.productId);
     this.apps = next;
     WprCore.saveApps(next);
@@ -388,7 +464,47 @@ struct Index {
         old.release();
       }
     }
-    this.message = '已卸载 ' + app.title;
+    this.message = '已卸载 ' + app.title + (deleteSave ? '（已同时删除存档与成就）' : '（存档与成就已保留）');
+  }
+
+  // E5: export diagnostics.zip through the system document picker.
+  private async exportDiagnostics(): Promise<void> {
+    if (this.diagExporting) return;
+    this.diagExporting = true;
+    this.message = '正在生成诊断包…';
+    const ok = await WprCore.exportDiagnostics(this.apps);
+    this.diagExporting = false;
+    this.message = ok ? '诊断包已导出（summary.txt + 日志 + 崩溃记录）' : '未导出诊断包';
+  }
+
+  // B3: storage usage panel, log cleanup and runtime re-extract.
+  private refreshStorageText(): void {
+    const s = WprCore.storageStats(this.apps);
+    this.storageText = '运行时副本：' + WprCore.formatBytes(s.runtimeBytes) + '\n' +
+      '游戏与存档：' + WprCore.formatBytes(s.appsBytes) + '\n' +
+      '游戏日志：' + WprCore.formatBytes(s.otherBytes) + '\n' +
+      '可用空间：' + (s.freeBytes >= 0 ? WprCore.formatBytes(s.freeBytes) : '未知');
+  }
+
+  private openStorage(): void {
+    this.refreshStorageText();
+    this.showStorage = true;
+  }
+
+  private clearGameLogs(): void {
+    const freed = WprCore.clearGameLogs(this.apps);
+    this.refreshStorageText();
+    this.message = '已清理游戏日志，释放 ' + WprCore.formatBytes(freed);
+  }
+
+  private rebuildRuntimeCopy(): void {
+    if (this.sessionPhase !== 'idle' || this.sdlActive || this.installing) {
+      this.message = '游戏运行、收尾或安装中，暂不能重建运行时';
+      return;
+    }
+    this.showStorage = false;
+    this.message = '正在重建运行时副本…';
+    RuntimeUnpacker.rebuild();
   }
 
   // ---------------------------------------------------------------- icons
@@ -842,7 +958,7 @@ struct Index {
         .backgroundColor(this.sessionPhase === 'idle' && !this.sdlActive ? '#3A2630' : '#242A36')
         .fontColor('#F0A0AE')
         .margin({ left: 8 })
-        .onClick(() => this.uninstall(app))
+        .onClick(() => this.askUninstall(app))
     }
     .width('100%')
     .padding(14)
@@ -869,6 +985,17 @@ struct Index {
           .alignItems(HorizontalAlign.Start)
 
           Blank()
+          Button('存储')
+            .fontSize(13)
+            .height(36)
+            .backgroundColor('#25324B')
+            .margin({ right: 8 })
+            .onClick(() => { this.openStorage(); })
+          Button('关于')
+            .fontSize(13)
+            .height(36)
+            .backgroundColor('#25324B')
+            .onClick(() => { this.showAbout = true; })
           Button('运行时状态')
             .fontSize(13)
             .height(36)
@@ -1075,8 +1202,12 @@ struct Index {
               .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
             Text(`入口: ${this.pending.manifest.entryPointAssembly}.dll → ${this.pending.manifest.entryPointType}`)
               .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
-            Text(`ZIP 条目: ${this.pending.entryCount} · 程序集: ${this.pending.manifest.assemblyParts.length}`)
+            Text(`ZIP 条目: ${this.pending.entryCount} · 程序集: ${this.pending.manifest.assemblyParts.length} · 解压后约 ${WprCore.formatBytes(this.pending.uncompressedBytes ?? 0)}`)
               .fontSize(13).fontColor('#9DB0D0').margin({ top: 6 })
+            if (this.isInstalledProductId(this.pending!.manifest.productId)) {
+              Text('已安装同 ProductID 的应用，继续将覆盖旧版本（存档与成就保留）')
+                .fontSize(12).fontColor('#F0B273').margin({ top: 8 })
+            }
             Row() {
               Button('取消').backgroundColor('#334155').onClick(() => this.pending = null)
               Button('安装').backgroundColor('#2F6FED').margin({ left: 12 }).onClick(() => this.confirmInstall())
@@ -1122,6 +1253,14 @@ struct Index {
             }
             .width('100%')
             .margin({ top: 8 })
+            Button(this.installCancelling ? '正在取消…' : '取消安装')
+              .width('100%')
+              .height(38)
+              .fontSize(14)
+              .backgroundColor('#334155')
+              .enabled(!this.installCancelling)
+              .margin({ top: 16 })
+              .onClick(() => this.cancelInstall())
           }
           .width('72%')
           .padding(22)
@@ -1356,6 +1495,206 @@ struct Index {
         .position({ y: 24 })
         .alignItems(HorizontalAlign.Center)
         .hitTestBehavior(HitTestMode.None)
+      }
+
+      // B3: storage usage & cleanup overlay
+      if (this.showStorage) {
+        Column() {
+          Column() {
+            Row() {
+              Text('存储与清理')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#F2F6FC')
+              Blank()
+              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showStorage = false)
+            }
+            .width('100%')
+            Text(this.storageText)
+              .fontSize(14)
+              .fontColor('#C7D5EC')
+              .lineHeight(24)
+              .margin({ top: 14 })
+              .width('100%')
+            Text('「重建运行时」会删除已解包的运行时副本并从内置负载重新解压（不影响游戏与存档）；「清理日志」删除轮转的游戏日志文件。')
+              .fontSize(11)
+              .fontColor('#8FA3C4')
+              .margin({ top: 10 })
+            Row() {
+              Button('重建运行时')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .backgroundColor('#25324B')
+                .onClick(() => this.rebuildRuntimeCopy())
+              Button('清理日志')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(13)
+                .backgroundColor('#25324B')
+                .margin({ left: 10 })
+                .onClick(() => this.clearGameLogs())
+            }
+            .width('100%')
+            .margin({ top: 18 })
+            Button('关闭')
+              .width('100%')
+              .height(38)
+              .fontSize(13)
+              .backgroundColor('#2F6FED')
+              .margin({ top: 12 })
+              .onClick(() => this.showStorage = false)
+          }
+          .width('82%')
+          .constraintSize({ maxWidth: 520 })
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .zIndex(40)
+      }
+
+      // E1/G6: About overlay (version / build / payload / diagnostics)
+      if (this.showAbout) {
+        Column() {
+          Column() {
+            Row() {
+              Text('关于 WPR')
+                .fontSize(19)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#F2F6FC')
+              Blank()
+              Text('×').fontSize(20).fontColor('#8FA3C4').onClick(() => this.showAbout = false)
+            }
+            .width('100%')
+
+            Column() {
+              Text(`版本  ${BUILD_VERSION}（${BUILD_VERSION_CODE}）`).fontSize(14).fontColor('#F2F6FC')
+              Text(`构建  ${BUILD_GIT_COMMIT} · ${BUILD_TIME}`).fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+              Text(`运行时负载  ${RUNTIME_PAYLOAD_VERSION}（${RUNTIME_PAYLOAD_FILES} 个文件）`)
+                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+              Text(`运行时状态  ${this.runtime && this.runtime.ready ? '就绪' : '缺少组件'}`)
+                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+              Text(`运行环境解包  ${this.rtUnpackState === 'ready' ? '已完成' : this.rtUnpackDone + '/' + this.rtUnpackTotal}`)
+                .fontSize(12).fontColor('#9DB0D0').margin({ top: 6 })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .width('100%')
+            .margin({ top: 14 })
+
+            Text('更新日志 0.2.0')
+              .fontSize(13)
+              .fontColor('#C7D5EC')
+              .margin({ top: 14 })
+            Text('· 前后台生命周期：切后台停帧并释放音频焦点，回前台恢复并重置计时\n· 退出确认与按游戏隔离存档；错误码、崩溃收集、异步解包、WMA 后台预转换\n· 运行时负载版本自动按内容哈希生成；关于页与诊断包导出')
+              .fontSize(11)
+              .fontColor('#8FA3C4')
+              .margin({ top: 4 })
+
+            Text('第三方组件：Mono、SDL2、FNA、FNA3D、FAudio、MojoShader、theorafile、FFmpeg、zlib、Mono.Cecil、Newtonsoft.Json 等，许可与源码来源见仓库 THIRD-PARTY-NOTICES.md 与 LICENSES/。')
+              .fontSize(11)
+              .fontColor('#8FA3C4')
+              .margin({ top: 10 })
+
+            Row() {
+              Button(this.diagExporting ? '正在导出…' : '导出诊断')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(14)
+                .backgroundColor('#25324B')
+                .enabled(!this.diagExporting)
+                .onClick(() => this.exportDiagnostics())
+              Button('关闭')
+                .layoutWeight(1)
+                .height(38)
+                .fontSize(14)
+                .backgroundColor('#2F6FED')
+                .margin({ left: 12 })
+                .onClick(() => this.showAbout = false)
+            }
+            .width('100%')
+            .margin({ top: 18 })
+          }
+          .width('86%')
+          .constraintSize({ maxWidth: 560 })
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .zIndex(40)
+      }
+
+      // B6: uninstall confirmation overlay
+      if (this.pendingUninstall) {
+        Column() {
+          Column() {
+            Text('卸载游戏')
+              .fontSize(19)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F2F6FC')
+            Text(`${this.pendingUninstall.title}（${this.pendingUninstall.productId}）`)
+              .fontSize(14)
+              .fontColor('#C7D5EC')
+              .margin({ top: 12 })
+            Text(`将释放约 ${WprCore.formatBytes(WprCore.dirSize(this.pendingUninstall.installDir))} 空间`)
+              .fontSize(12)
+              .fontColor('#9DB0D0')
+              .margin({ top: 6 })
+            Row() {
+              Text(this.uninstallDeleteSave ? '☑' : '☐')
+                .fontSize(18)
+                .fontColor(this.uninstallDeleteSave ? '#F0A0AE' : '#8FA3C4')
+              Text('同时删除存档与成就')
+                .fontSize(13)
+                .fontColor('#C7D5EC')
+                .margin({ left: 8 })
+            }
+            .margin({ top: 16 })
+            .onClick(() => { this.uninstallDeleteSave = !this.uninstallDeleteSave; })
+            Row() {
+              Button('取消')
+                .layoutWeight(1)
+                .height(40)
+                .backgroundColor('#334155')
+                .onClick(() => { this.pendingUninstall = null; })
+              Button('卸载')
+                .layoutWeight(1)
+                .height(40)
+                .backgroundColor('#B83A4B')
+                .margin({ left: 12 })
+                .onClick(() => {
+                  const app = this.pendingUninstall;
+                  if (app) this.doUninstall(app, this.uninstallDeleteSave);
+                })
+            }
+            .width('100%')
+            .margin({ top: 20 })
+          }
+          .width('80%')
+          .constraintSize({ maxWidth: 460 })
+          .padding(22)
+          .borderRadius(16)
+          .backgroundColor('#1B2437')
+          .border({ width: 1, color: '#3A4C6D' })
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .zIndex(40)
       }
 
       // A1: in-game summonable exit handle (top-left, small & translucent; hidden while prompt is up)

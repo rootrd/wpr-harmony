@@ -1,0 +1,39 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test deps
+        run: sudo apt-get update && sudo apt-get install -y g++ zlib1g-dev
+      - name: Run unit tests
+        run: bash tests/unit/run.sh
+      - name: Verify tag matches app.json5 version and generated files
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          VERSION=$(python3 scripts/release/bump_version.py --print | python3 -c "import json,sys; print(json.load(sys.stdin)['versionName'])")
+          echo "tag=$TAG app=$VERSION"
+          test "$TAG" = "$VERSION"
+          python3 scripts/gen_payload_version.py --check
+      - name: Create GitHub Release draft with HAP (if provided via release asset workflow)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: false
+          body_path: docs/CHANGELOG.md
+          files: |
+            ${{ github.workspace }}/dist/*.hap
+            ${{ github.workspace }}/dist/*.sha256
+        continue-on-error: true
+      - name: Release summary
+        run: |
+          echo "HAP signing requires local HarmonyOS SDK (DevEco) signing material;"
+          echo "run scripts/release/release.sh locally to build, sign and upload the HAP."

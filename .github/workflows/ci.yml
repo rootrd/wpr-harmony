@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native test deps
+        run: sudo apt-get update && sudo apt-get install -y g++ zlib1g-dev
+      - name: Run XAP validation + zip safety unit tests (G3)
+        run: bash tests/unit/run.sh
+      - name: Check generated payload version is up to date (B2)
+        run: python3 scripts/gen_payload_version.py --check
+      - name: Check version metadata / BuildInfo consistency (G6)
+        run: |
+          python3 scripts/release/bump_version.py --print
+          test -f hap/entry/src/main/ets/common/BuildInfo.ets
+
+  docs-and-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch files are syntactically well-formed
+        run: |
+          for p in patches/*.patch; do
+            test -s "$p"
+            grep -q '^diff --git ' "$p"
+            echo "ok $p ($(wc -l < "$p") lines)"
+          done
+      - name: Required governance docs exist (F4/G4)
+        run: |
+          test -s THIRD-PARTY-NOTICES.md
+          test -s docs/architecture.md
+          test -s docs/troubleshooting.md
+          test -s docs/CHANGELOG.md
+          test -s CONTRIBUTING.md
+
+  managed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build WPR managed layer (netstandard2.0)
+        run: dotnet build managed/Core/WPR.Launcher/WPR.Launcher.csproj -c Release -p:RestoreSources="https://api.nuget.org/v3/index.json"
+      - name: Build test game
+        run: dotnet build testgame/TestGame.csproj -c Release -p:RestoreSources="https://api.nuget.org/v3/index.json"

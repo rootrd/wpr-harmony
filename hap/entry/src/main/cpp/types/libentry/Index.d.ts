@@ -56,6 +56,7 @@ export interface LaunchResult {
 export function parseXap(path: string): string;
 export function installXap(xapPath: string, destDir: string): string;
 export function startInstall(xapPath: string, destDir: string): string;
+export function cancelInstall(): string;
 export function getInstallState(): string;
 export function scanWma(rootDir: string): string;
 export function checkRuntime(runtimeDir: string): string;

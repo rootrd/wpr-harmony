@@ -10,3 +10,7 @@ g++ -std=c++17 -O1 -pthread -I"$HERE/shims" -I"$ROOT/hap/entry/src/main/cpp" \
   "$HERE/test_xap_validate.cpp" "$ROOT/hap/entry/src/main/cpp/zip_reader.cpp" \
   -lz -o "$BUILD/test_xap_validate"
 python3 "$HERE/compare_results.py" "$BUILD"
+g++ -std=c++17 -O1 -pthread -I"$HERE/shims" -I"$ROOT/hap/entry/src/main/cpp" \
+  "$HERE/test_zip_safety.cpp" "$ROOT/hap/entry/src/main/cpp/zip_reader.cpp" \
+  -lz -o "$BUILD/test_zip_safety"
+"$BUILD/test_zip_safety" "$BUILD/fixtures/valid.xap" "$BUILD/scratch_zip"

@@ -678,6 +678,26 @@ static void ConvertWmaInDir(const std::string &dir, const std::string &dataRoot)
   OH_LOG_INFO(LOG_APP, "WprAudio: launch conversion done ok=%{public}d failed=%{public}d", sh.ok, sh.failed);
 }
 
+// E5: rotate a log file when it would exceed kLogMaxBytes, keeping kLogBackups
+// older files (game.log -> game.log.1 -> ... -> game.log.3).
+static const long kLogMaxBytes = 2L * 1024L * 1024L;
+static const int kLogBackups = 3;
+
+static void RotateLogFiles(const std::string &logPath) {
+  std::string oldest = logPath + "." + std::to_string(kLogBackups);
+  remove(oldest.c_str());
+  for (int i = kLogBackups - 1; i >= 1; --i) {
+    std::string from = logPath + "." + std::to_string(i);
+    std::string to = logPath + "." + std::to_string(i + 1);
+    rename(from.c_str(), to.c_str());
+  }
+  // Rotate the active file only when it already has content.
+  struct stat st;
+  if (stat(logPath.c_str(), &st) == 0 && st.st_size > 0) {
+    rename(logPath.c_str(), (logPath + ".1").c_str());
+  }
+}
+
 struct StdioTeeGuard {
   int savedOut = -1;
   int savedErr = -1;
@@ -701,11 +721,23 @@ struct StdioTeeGuard {
     active = true;
     int rfd = fds[0];
     worker = std::thread([rfd, logPath]() {
-      FILE *lf = fopen(logPath.c_str(), "wb");
+      struct stat st;
+      if (stat(logPath.c_str(), &st) == 0 && st.st_size >= kLogMaxBytes) {
+        RotateLogFiles(logPath);
+      }
+      FILE *lf = fopen(logPath.c_str(), "ab");
+      long written = 0;
       char buf[1024];
       ssize_t n;
       while ((n = read(rfd, buf, sizeof(buf))) > 0) {
-        if (lf) { fwrite(buf, 1, (size_t)n, lf); fflush(lf); }
+        if (lf && written > 0 && written + (long)n > kLogMaxBytes) {
+          fclose(lf);
+          lf = nullptr;
+          RotateLogFiles(logPath);
+          lf = fopen(logPath.c_str(), "ab");
+          written = 0;
+        }
+        if (lf) { fwrite(buf, 1, (size_t)n, lf); fflush(lf); written += (long)n; }
         buf[n] = 0;
         char *line = buf;
         while (*line) {
@@ -719,7 +751,8 @@ struct StdioTeeGuard {
       close(rfd);
       if (lf) fclose(lf);
     });
-    OH_LOG_INFO(LOG_APP, "WprGame: stdout/stderr tee -> %{public}s", logPath.c_str());
+    OH_LOG_INFO(LOG_APP, "WprGame: stdout/stderr tee -> %{public}s (rotate at %{public}ld bytes, %{public}d backups)",
+                logPath.c_str(), kLogMaxBytes, kLogBackups);
   }
 
   ~StdioTeeGuard() {

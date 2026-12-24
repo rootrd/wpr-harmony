@@ -4,6 +4,10 @@ import picker from '@ohos.file.picker';
 import hilog from '@ohos.hilog';
 import bundleManager from '@ohos.bundle.bundleManager';
 import deviceInfo from '@ohos.deviceInfo';
+import zlib from '@ohos.zlib';
+import statvfs from '@ohos.file.statvfs';
+import { BUILD_VERSION, BUILD_VERSION_CODE, BUILD_GIT_COMMIT, BUILD_TIME } from './BuildInfo';
+import { RUNTIME_PAYLOAD_VERSION } from '../service/PayloadVersion';
 
 const DOMAIN: number = 0x5B2B;
 const TAG: string = 'WprCore';
@@ -34,6 +38,7 @@ export interface ParseResult {
   code?: string;
   error: string;
   entryCount: number;
+  uncompressedBytes?: number;
   manifest: Manifest;
 }
 
@@ -101,6 +106,13 @@ export interface WmaConvertStatus {
 export interface StatusError {
   code: string;
   message: string;
+}
+
+export interface StorageStats {
+  runtimeBytes: number;
+  appsBytes: number;
+  otherBytes: number;
+  freeBytes: number;
 }
 
 export interface InstalledApp {
@@ -201,6 +213,10 @@ export class WprCore {
 
   static installState(): InstallState {
     return JSON.parse(wprCore.getInstallState()) as InstallState;
+  }
+
+  static cancelInstall(): InstallState {
+    return JSON.parse(wprCore.cancelInstall()) as InstallState;
   }
 
   static notificationsPath(): string {
@@ -391,6 +407,10 @@ export class WprCore {
         return '不是有效的 XAP 压缩包：文件损坏、为空或未下载完整';
       case 'E_ZIP_ENCRYPTED':
         return '压缩包条目已加密（密码保护的 ZIP），无法安装';
+      case 'E_ZIP_UNSAFE':
+        return '压缩包包含不安全内容（路径穿越、重名/大小写冲突、异常条目数或 zip bomb 压缩比），已拒绝导入';
+      case 'E_INSTALL_CANCELLED':
+        return '已取消安装';
       case 'E_DRM':
         return '检测到 DRM / 加密的 XAP（商店 PlayReady 封装，或带 WMAppPRHeader.xml 的签名包）。请使用已购并解密的 XAP';
       case 'E_MANIFEST_UNREADABLE':
@@ -477,6 +497,215 @@ export class WprCore {
       fileIo.rmdirSync(dir);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'removeRecursive failed: %{public}s', dir);
+    }
+  }
+
+  // ------------------------------------------------------- storage & diagnostics
+
+  static dirSize(dir: string): number {
+    let total = 0;
+    try {
+      if (!fileIo.accessSync(dir)) return 0;
+      const children = fileIo.listFileSync(dir);
+      for (const child of children) {
+        const full = dir + '/' + child;
+        try {
+          const st = fileIo.statSync(full);
+          if (st.isDirectory()) {
+            total += WprCore.dirSize(full);
+          } else {
+            total += st.size;
+          }
+        } catch (err) {
+          // skip unreadable entry
+        }
+      }
+    } catch (err) {
+      // missing dir
+    }
+    return total;
+  }
+
+  static formatBytes(n: number): string {
+    if (n >= 1024 * 1024 * 1024) return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  static freeBytes(): number {
+    try {
+      return statvfs.getFreeSizeSync(WprCore.dataDir());
+    } catch (err) {
+      return -1;
+    }
+  }
+
+  static storageStats(apps: InstalledApp[]): StorageStats {
+    let appsBytes = 0;
+    for (const app of apps) {
+      appsBytes += WprCore.dirSize(app.installDir);
+      appsBytes += WprCore.dirSize(WprCore.dataDir() + '/IsolatedStore/' + app.productId);
+    }
+    const runtimeBytes = WprCore.dirSize(WprCore.runtimeDir());
+    const logsBytes = WprCore.dirSize(WprCore.dataDir() + '/logs');
+    let free = WprCore.freeBytes();
+    if (free < 0) free = -1;
+    return {
+      runtimeBytes: runtimeBytes,
+      appsBytes: appsBytes,
+      otherBytes: logsBytes,
+      freeBytes: free
+    };
+  }
+
+  // B3: delete rotated game logs (app-level + per-game) and return bytes freed.
+  static clearGameLogs(apps: InstalledApp[]): number {
+    let freed = 0;
+    const data = WprCore.dataDir();
+    const names: string[] = ['game.log', 'game.log.1', 'game.log.2', 'game.log.3'];
+    const removeOne = (path: string): void => {
+      try {
+        if (!fileIo.accessSync(path)) return;
+        const st = fileIo.statSync(path);
+        fileIo.unlinkSync(path);
+        freed += st.size;
+      } catch (err) {
+        // ignore
+      }
+    };
+    for (const n of names) removeOne(data + '/' + n);
+    for (const app of apps) {
+      for (const n of names) removeOne(app.installDir + '/' + n);
+    }
+    return freed;
+  }
+
+  static diagnosticsSummary(apps: InstalledApp[]): string {
+    const lines: string[] = [];
+    lines.push('WPR Diagnostics');
+    lines.push('generatedAt=' + new Date().toISOString());
+    lines.push('version=' + BUILD_VERSION + ' (' + BUILD_VERSION_CODE + ')');
+    lines.push('commit=' + BUILD_GIT_COMMIT + ' buildTime=' + BUILD_TIME);
+    lines.push('payloadVersion=' + RUNTIME_PAYLOAD_VERSION);
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      lines.push('bundle=' + info.name + ' versionName=' + info.versionName + ' versionCode=' + info.versionCode);
+    } catch (err) {
+      lines.push('bundle=unavailable');
+    }
+    lines.push('device=' + deviceInfo.manufacture + ' ' + deviceInfo.marketName + ' (' + deviceInfo.productModel + ')');
+    lines.push('os=' + deviceInfo.osFullName + ' api=' + deviceInfo.sdkApiVersion + ' abi=' + deviceInfo.abiList);
+    let status = '';
+    try {
+      status = fileIo.accessSync(WprCore.runtimeStatusPath()) ? fileIo.readTextSync(WprCore.runtimeStatusPath()).trim() : '';
+    } catch (err) {
+      status = '';
+    }
+    lines.push('runtimeStatus=' + status);
+    const stats = WprCore.storageStats(apps);
+    lines.push('storage: runtime=' + WprCore.formatBytes(stats.runtimeBytes) + ' apps=' + WprCore.formatBytes(stats.appsBytes) +
+      ' free=' + (stats.freeBytes >= 0 ? WprCore.formatBytes(stats.freeBytes) : 'unknown'));
+    lines.push('installedApps=' + apps.length);
+    for (const app of apps) {
+      let appStatus = '';
+      try {
+        appStatus = fileIo.accessSync(app.installDir) ? 'present' : 'missing';
+      } catch (err) {
+        appStatus = 'missing';
+      }
+      lines.push('- ' + app.productId + ' | ' + app.title + ' | v' + app.version + ' | ' + app.runtimeType +
+        ' | ' + appStatus + ' | dir=' + WprCore.formatBytes(WprCore.dirSize(app.installDir)) +
+        ' | save=' + WprCore.formatBytes(WprCore.dirSize(WprCore.dataDir() + '/IsolatedStore/' + app.productId)) +
+        ' | wma=' + app.wmaCount + ' | installed=' + app.installedTime);
+    }
+    lines.push('attach: summary.txt, build_info.txt, logs/*, crash.log, crash_last.log, diagnostics.zip');
+    return lines.join('\n') + '\n';
+  }
+
+  private static copyIfExists(src: string, dst: string): void {
+    try {
+      if (!fileIo.accessSync(src)) return;
+      fileIo.copyFileSync(src, dst);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'diag copy failed: %{public}s', src);
+    }
+  }
+
+  // E5: build a diagnostics zip (summary + logs + crash logs) and save it through the
+  // system document picker (no storage permission required).
+  static async exportDiagnostics(apps: InstalledApp[]): Promise<boolean> {
+    const data = WprCore.dataDir();
+    const stage = data + '/diag_stage';
+    const zipPath = data + '/diagnostics.zip';
+    try {
+      WprCore.removeRecursive(stage);
+      fileIo.mkdirSync(stage, true);
+      fileIo.mkdirSync(stage + '/logs', true);
+      const summary = WprCore.diagnosticsSummary(apps);
+      const fd = fileIo.openSync(stage + '/summary.txt',
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      try {
+        fileIo.writeSync(fd.fd, summary);
+      } finally {
+        fileIo.closeSync(fd);
+      }
+      WprCore.copyIfExists(data + '/build_info.txt', stage + '/build_info.txt');
+      WprCore.copyIfExists(data + '/crash.log', stage + '/crash.log');
+      WprCore.copyIfExists(data + '/crash_last.log', stage + '/crash_last.log');
+      WprCore.copyIfExists(data + '/game.log', stage + '/logs/app.game.log');
+      for (const suffix of ['1', '2', '3']) {
+        WprCore.copyIfExists(data + '/game.log.' + suffix, stage + '/logs/app.game.log.' + suffix);
+      }
+      WprCore.copyIfExists(data + '/notifications.jsonl', stage + '/notifications.jsonl');
+      WprCore.copyIfExists(data + '/wma_convert.json', stage + '/wma_convert.json');
+      for (const app of apps) {
+        WprCore.copyIfExists(app.installDir + '/game.log', stage + '/logs/' + app.productId + '.game.log');
+      }
+      try {
+        if (fileIo.accessSync(zipPath)) fileIo.unlinkSync(zipPath);
+      } catch (err) {
+        // ignore
+      }
+      const zopts: zlib.Options = { level: zlib.CompressLevel.COMPRESS_LEVEL_DEFAULT_COMPRESSION };
+      await zlib.compressFile(stage, zipPath, zopts);
+      if (!fileIo.accessSync(zipPath)) return false;
+      const d = new Date();
+      const pad = (n: number): string => (n < 10 ? '0' + n : '' + n);
+      const name = 'wpr-diagnostics-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+        pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.zip';
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [name];
+      const documentPicker = new picker.DocumentViewPicker();
+      const uris = await documentPicker.save(options);
+      if (uris.length === 0) return false;
+      const src = fileIo.openSync(zipPath, fileIo.OpenMode.READ_ONLY);
+      const dst = fileIo.openSync(uris[0],
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      try {
+        const buf = new ArrayBuffer(64 * 1024);
+        let pos = 0;
+        while (true) {
+          const n = fileIo.readSync(src.fd, buf, { offset: pos, length: buf.byteLength });
+          if (n <= 0) break;
+          fileIo.writeSync(dst.fd, buf, { offset: pos, length: n });
+          pos += n;
+        }
+      } finally {
+        fileIo.closeSync(src);
+        fileIo.closeSync(dst);
+      }
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'exportDiagnostics failed: %{public}s', String(err));
+      return false;
+    } finally {
+      WprCore.removeRecursive(stage);
+      try {
+        if (fileIo.accessSync(zipPath)) fileIo.unlinkSync(zipPath);
+      } catch (err) {
+        // ignore
+      }
     }
   }
 }

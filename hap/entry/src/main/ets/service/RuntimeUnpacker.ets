@@ -2,12 +2,14 @@ import fs from '@ohos.file.fs';
 import common from '@ohos.app.ability.common';
 import hilog from '@ohos.hilog';
 import { BusinessError } from '@ohos.base';
+import { RUNTIME_PAYLOAD_VERSION, RUNTIME_PAYLOAD_FILES } from './PayloadVersion';
 
 const DOMAIN: number = 0x5B2B;
 const TAG: string = 'WprUnpack';
 
-// Bump RUNTIME_PAYLOAD_VERSION whenever the bundled payload changes.
-export const RUNTIME_PAYLOAD_VERSION: string = '2026-12-24-a2';
+// B2: RUNTIME_PAYLOAD_VERSION is generated from the content hash of
+// rawfile/wpr_runtime by scripts/gen_payload_version.py (no manual bumping).
+export { RUNTIME_PAYLOAD_VERSION, RUNTIME_PAYLOAD_FILES };
 
 // AppStorage keys (observed by pages/Index.ets via @StorageLink):
 //   rtUnpackState : 'checking' | 'running' | 'ready' | 'error'
@@ -75,6 +77,43 @@ export class RuntimeUnpacker {
       // ignore
     }
     RuntimeUnpacker.run();
+  }
+
+  // B3: wipe the extracted runtime copy and re-extract from the bundled rawfile payload.
+  static rebuild(): void {
+    if (RuntimeUnpacker.running || RuntimeUnpacker.context === null) return;
+    const ctx = RuntimeUnpacker.context;
+    const dir = ctx.filesDir + '/wpr/runtime';
+    RuntimeUnpacker.removeDir(dir);
+    try {
+      fs.mkdirSync(dir, true);
+    } catch (err) {
+      // exists
+    }
+    RuntimeUnpacker.run();
+  }
+
+  private static removeDir(dir: string): void {
+    try {
+      if (!fs.accessSync(dir)) return;
+      const children = fs.listFileSync(dir) as string[];
+      for (const child of children) {
+        const full = dir + '/' + child;
+        try {
+          const st = fs.statSync(full);
+          if (st.isDirectory()) {
+            RuntimeUnpacker.removeDir(full);
+          } else {
+            fs.unlinkSync(full);
+          }
+        } catch (err) {
+          // skip unreadable entry
+        }
+      }
+      fs.rmdirSync(dir);
+    } catch (err) {
+      // missing dir
+    }
   }
 
   private static buildItems(context: common.UIAbilityContext, dir: string): UnpackFileItem[] {

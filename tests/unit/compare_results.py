@@ -18,6 +18,10 @@ EXPECT = {
     "no_entrytype.xap": "E_NO_ENTRY", "no_entryasm.xap": "E_NO_ENTRY_ASSEMBLY",
     "no_parts.xap": "E_NO_ASSEMBLIES", "entry_not_listed.xap": "E_ENTRY_MISSING",
     "entry_file_missing.xap": "E_ENTRY_MISSING",
+    "traversal.xap": "E_ZIP_UNSAFE", "abs_path.xap": "E_ZIP_UNSAFE",
+    "dup_names.xap": "E_ZIP_UNSAFE", "case_collision.xap": "E_ZIP_UNSAFE",
+    "zipbomb.xap": "E_ZIP_UNSAFE", "too_many.xap": "E_ZIP_UNSAFE",
+    "bad_utf8_name.xap": "E_ZIP_UNSAFE",
 }
 paths = [os.path.join(FIX, n) for n in EXPECT]
 out = subprocess.run([EXE, *paths], capture_output=True, text=True)

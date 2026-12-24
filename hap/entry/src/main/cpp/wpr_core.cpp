@@ -562,6 +562,16 @@ static bool ValidateXapFile(const std::string &path, XapInfo &info, std::string 
     msg = "invalid zip/xap archive (corrupted or truncated download)";
     return false;
   }
+  {
+    // F2: reject malicious/pathological archives before anything is written to disk.
+    std::string unsafe;
+    if (!ValidateEntries(info.entries, unsafe)) {
+      fclose(fp);
+      code = "E_ZIP_UNSAFE";
+      msg = "unsafe archive: " + unsafe;
+      return false;
+    }
+  }
   if (info.entries.empty()) {
     fclose(fp);
     code = "E_ZIP";
@@ -714,7 +724,9 @@ static napi_value ParseXap(napi_env env, napi_callback_info info) {
     return ReturnJson(env, ErrorJson(code, msg));
   }
   std::string out = "{\"ok\":true,\"code\":\"OK\",\"error\":\"\",\"entryCount\":" +
-                    std::to_string(xi.entries.size()) + ",\"manifest\":" + ManifestJson(xi.manifest) + "}";
+                    std::to_string(xi.entries.size()) +
+                    ",\"uncompressedBytes\":" + std::to_string(TotalUncompressedBytes(xi.entries)) +
+                    ",\"manifest\":" + ManifestJson(xi.manifest) + "}";
   return ReturnJson(env, out);
 }
 
@@ -731,11 +743,29 @@ static napi_value InstallXap(napi_env env, napi_callback_info info) {
   int extracted = 0, skipped = 0;
   bool ok = ExtractAll(fp, xi.entries, destDir, extracted, skipped);
   fclose(fp);
-  if (!ok) return ReturnJson(env, ErrorJson("E_EXTRACT", "extraction failed (storage full or I/O error)"));
+  if (!ok) {
+    // B5/F2: never leave a half-extracted directory behind on failure.
+    RemoveTree(destDir);
+    return ReturnJson(env, ErrorJson("E_EXTRACT", "extraction failed (storage full, archive changed or I/O error)"));
+  }
 
   std::vector<std::string> wmaFiles;
   ScanWmaRecursive(destDir, wmaFiles);
   return ReturnJson(env, InstallResultJson(xi.manifest, extracted, skipped, static_cast<int>(wmaFiles.size())));
+}
+
+static std::atomic<bool> gInstallCancel{false};
+
+static napi_value CancelInstall(napi_env env, napi_callback_info info) {
+  (void)info;
+  {
+    std::lock_guard<std::mutex> lock(gInstall.mu);
+    if (gInstall.running) {
+      gInstallCancel.store(true);
+      gInstall.phase = "cancelling";
+    }
+  }
+  return ReturnJson(env, InstallStateJson());
 }
 
 static napi_value StartInstall(napi_env env, napi_callback_info info) {
@@ -779,6 +809,7 @@ static napi_value StartInstall(napi_env env, napi_callback_info info) {
     gInstall.phase = "extract";
     gInstall.result = "null";
   }
+  gInstallCancel.store(false);
   // Detached worker: extraction never blocks the ArkUI thread, ArkTS polls getInstallState().
   std::thread([xapPath, destDir, manifest, total]() {
     FILE *fp = fopen(xapPath.c_str(), "rb");
@@ -786,14 +817,24 @@ static napi_value StartInstall(napi_env env, napi_callback_info info) {
     bool ok = false;
     int extracted = 0, skipped = 0;
     if (fp && OpenZip(fp, entries)) {
-      ok = ExtractAll(fp, entries, destDir, extracted, skipped, [total](int cur, int tot) {
-        std::lock_guard<std::mutex> lock(gInstall.mu);
-        gInstall.current = cur;
-        gInstall.total = tot > 0 ? tot : total;
-      });
+      std::string unsafe;
+      if (ValidateEntries(entries, unsafe)) {
+        ok = ExtractAll(fp, entries, destDir, extracted, skipped,
+                        [total](int cur, int tot) {
+                          std::lock_guard<std::mutex> lock(gInstall.mu);
+                          if (gInstall.current != cur) gInstall.current = cur;
+                          gInstall.total = tot > 0 ? tot : total;
+                        },
+                        []() { return gInstallCancel.load(); });
+      }
       fclose(fp);
     } else if (fp) {
       fclose(fp);
+    }
+    bool cancelled = gInstallCancel.load();
+    if (!ok) {
+      // B5: remove partial files/directories on both failure and user cancel.
+      RemoveTree(destDir);
     }
     std::vector<std::string> wmaFiles;
     if (ok) {
@@ -803,16 +844,22 @@ static napi_value StartInstall(napi_env env, napi_callback_info info) {
       }
       ScanWmaRecursive(destDir, wmaFiles);
     }
-    std::string result = ok
-        ? InstallResultJson(manifest, extracted, skipped, static_cast<int>(wmaFiles.size()))
-        : ErrorJson("E_EXTRACT", "extraction failed (archive changed, storage full or I/O error)");
+    std::string result;
+    if (ok) {
+      result = InstallResultJson(manifest, extracted, skipped, static_cast<int>(wmaFiles.size()));
+    } else if (cancelled) {
+      result = ErrorJson("E_INSTALL_CANCELLED", "install cancelled by user");
+    } else {
+      result = ErrorJson("E_EXTRACT", "extraction failed (archive changed, storage full or I/O error)");
+    }
     std::lock_guard<std::mutex> lock(gInstall.mu);
     gInstall.running = false;
     gInstall.done = true;
     gInstall.ok = ok;
-    gInstall.phase = ok ? "done" : "failed";
+    gInstall.phase = ok ? "done" : (cancelled ? "cancelled" : "failed");
     gInstall.result = result;
     if (ok) gInstall.current = gInstall.total;
+    gInstallCancel.store(false);
   }).detach();
   return ReturnJson(env, InstallStateJson());
 }
@@ -1061,6 +1108,7 @@ static napi_value Init(napi_env env, napi_value exports) {
       {"parseXap", ParseXap},
       {"installXap", InstallXap},
       {"startInstall", StartInstall},
+      {"cancelInstall", CancelInstall},
       {"getInstallState", GetInstallState},
       {"scanWma", ScanWma},
       {"checkRuntime", CheckRuntime},
