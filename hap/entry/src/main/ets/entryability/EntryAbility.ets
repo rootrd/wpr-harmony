@@ -17,8 +17,26 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<string>('filesDir', this.context.filesDir);
     hilog.info(DOMAIN, TAG, 'onCreate, filesDir=%{public}s', this.context.filesDir);
     AppStorage.setOrCreate<string>('rtUnpackState', 'checking');
+    AppStorage.setOrCreate<string>('wprLifecycleState', 'foreground');
     RuntimeUnpacker.start(this.context);
     WprCore.writeBuildInfo();
+  }
+
+  // A2: publish ability lifecycle to AppStorage so Index and SDL pause/resume
+  // together with the ability (background stops frames/audio, foreground restores).
+  onForeground(): void {
+    AppStorage.setOrCreate<string>('wprLifecycleState', 'foreground');
+    hilog.info(DOMAIN, TAG, 'onForeground');
+  }
+
+  onBackground(): void {
+    AppStorage.setOrCreate<string>('wprLifecycleState', 'background');
+    hilog.info(DOMAIN, TAG, 'onBackground');
+  }
+
+  onDestroy(): void {
+    AppStorage.setOrCreate<string>('wprLifecycleState', 'destroyed');
+    hilog.info(DOMAIN, TAG, 'onDestroy');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

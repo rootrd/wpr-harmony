@@ -11,7 +11,10 @@ import { UIContext } from '@ohos.arkui.UIContext';
 import { addRootNode, removeRootNode } from '../service/adapter_c/utils/AdapterTs';
 import { NodeParams, NodeType, ViewNodeController } from '../service/adapter_c/common/Node';
 import { XComponentModel } from '../service/adapter_c/common/ComponentModel';
-import { notifySdlAboutToAppear, requestSdlQuit, sdlRunningThreads, releaseSdlSession } from '../service/SdlModule';
+import {
+  notifySdlAboutToAppear, notifySdlPageShow, notifySdlPageHide,
+  requestSdlQuit, sdlRunningThreads, releaseSdlSession
+} from '../service/SdlModule';
 import { RuntimeUnpacker } from '../service/RuntimeUnpacker';
 
 interface NotifPayload {
@@ -50,6 +53,7 @@ struct Index {
   @State private crashBanner: string = '';
   @State private crashText: string = '';
   @State private showCrash: boolean = false;
+  @StorageLink('wprLifecycleState') @Watch('onLifecycleChange') private lifecycleState: string = 'foreground';
   @StorageLink('rtUnpackState') @Watch('onRtUnpackChange') private rtUnpackState: string = 'checking';
   @StorageLink('rtUnpackDone') private rtUnpackDone: number = 0;
   @StorageLink('rtUnpackTotal') private rtUnpackTotal: number = 287;
@@ -59,6 +63,8 @@ struct Index {
   @State private launchMusicText: string = '';
   @State private sessionPhase: string = 'idle'; // idle | starting | running | stopping
   @State private exitConfirmVisible: boolean = false;
+  @State private pageVisible: boolean = true;
+  private sdlPausedByLifecycle: boolean = false;
   private activeProductId: string = '';
   private releaseInProgress: boolean = false;
   private stopDeadline: number = 0;
@@ -84,6 +90,40 @@ struct Index {
       this.crashBanner = this.crashHeadline(crash);
     }
     this.scheduleIdlePreconvert(1200);
+  }
+
+  // A2: unify ability lifecycle (AppStorage) and page visibility so the native
+  // game thread pauses rendering/audio on background and resumes on foreground.
+  onPageShow(): void {
+    this.pageVisible = true;
+    this.syncSdlVisibility();
+  }
+
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.syncSdlVisibility();
+  }
+
+  private onLifecycleChange(): void {
+    this.syncSdlVisibility();
+  }
+
+  private syncSdlVisibility(): void {
+    const active = this.lifecycleState === 'foreground' && this.pageVisible;
+    const sessionActive = this.sdlActive &&
+      (this.sessionPhase === 'running' || this.sessionPhase === 'starting');
+    if (!sessionActive) {
+      return;
+    }
+    if (active) {
+      if (this.sdlPausedByLifecycle) {
+        this.sdlPausedByLifecycle = false;
+        notifySdlPageShow();
+      }
+    } else if (!this.sdlPausedByLifecycle) {
+      this.sdlPausedByLifecycle = true;
+      notifySdlPageHide();
+    }
   }
 
   // Builds a one-line summary from crash.log (native signal block or managed exception).
@@ -578,6 +618,9 @@ struct Index {
     this.sessionPhase = 'stopping';
     this.stopDeadline = Date.now() + 15000;
     this.exitConfirmVisible = false;
+    // A2: never push SDL_QUIT while the SDL thread is blocked on resumeSem.
+    this.sdlPausedByLifecycle = false;
+    notifySdlPageShow();
     try {
       this.writeTextFile(WprCore.dataDir() + '/quit_requested', String(Date.now()));
     } catch (err) {
@@ -618,6 +661,7 @@ struct Index {
     this.achQueue = [];
     this.exitConfirmVisible = false;
     this.sdlActive = false;
+    this.sdlPausedByLifecycle = false;
     removeRootNode(this.sdlWindowId);
     this.rootNodeController = null;
     this.sessionPhase = 'idle';

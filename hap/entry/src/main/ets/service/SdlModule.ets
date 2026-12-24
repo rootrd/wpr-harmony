@@ -371,9 +371,12 @@ enum NativeState {
   PAUSED
 }
 
-let currentNativeState: NativeState
-let nextNativeState: NativeState
-let isResumedCalled: Boolean
+// A2: explicit INIT state and idempotent pause/resume transitions. The original
+// state machine left RESUMED without calling nativeResume(), so once paused the
+// SDL game thread stayed blocked forever on g_ohosResumeSem.
+let currentNativeState: NativeState = NativeState.INIT
+let nextNativeState: NativeState = NativeState.INIT
+let isResumedCalled: boolean = true
 
 function handleNativeState(): void {
   if (nextNativeState == currentNativeState) {
@@ -392,17 +395,25 @@ function handleNativeState(): void {
   }
 
   if (nextNativeState == NativeState.RESUMED) {
+    nativeResume()
     currentNativeState = nextNativeState
+    return
   }
 }
 
 function resumeNativeThread(): void {
+  if (nextNativeState == NativeState.RESUMED) {
+    return
+  }
   nextNativeState = NativeState.RESUMED
   isResumedCalled = true
   handleNativeState()
 }
 
 function pauseNativeThread(): void {
+  if (nextNativeState == NativeState.PAUSED) {
+    return
+  }
   nextNativeState = NativeState.PAUSED
   isResumedCalled = false
   handleNativeState()
@@ -414,6 +425,12 @@ export function notifySdlPageShow(): void {
 
 export function notifySdlPageHide(): void {
   pauseNativeThread()
+}
+
+// A2: a background/quit request must wake a paused SDL thread before pushing
+// SDL_QUIT, otherwise the game loop never drains the quit event and teardown hangs.
+export function wakeSdlFromPause(): void {
+  resumeNativeThread()
 }
 
 // 壳层把游戏库与入口交给 SDL：WPR 由 libwprhost.so 的 wpr_sdl_main 在 SDL 线程上
@@ -434,14 +451,15 @@ export function notifySdlAboutToAppear(resourceMannagerContext: Context, windowI
 }
 
 export function notifySdlAboutToDisappear() {
-  nativeRequestQuit()
+  requestSdlQuit()
 }
 
 // A4: non-blocking session teardown protocol.
-//   requestSdlQuit()      -> push SDL_QUIT (never blocks ArkUI thread)
+//   requestSdlQuit()      -> wake paused SDL thread, push SDL_QUIT (never blocks ArkUI thread)
 //   sdlRunningThreads()   -> count of game main threads still running
 //   releaseSdlSession()   -> once threads == 0: join handles, release tsfn/ref (idempotent)
 export function requestSdlQuit(): void {
+  wakeSdlFromPause()
   nativeRequestQuit()
 }
 
@@ -470,7 +488,12 @@ export function resetSdlCustomCursor(): void {
 export function releaseSdlSession(): boolean {
   resetSdlCustomCursor()
   try {
-    return nativeReleaseSession()
+    const ok = nativeReleaseSession()
+    // Each new session gets fresh SDL pause/resume semaphores; reset our state.
+    currentNativeState = NativeState.INIT
+    nextNativeState = NativeState.INIT
+    isResumedCalled = true
+    return ok
   } catch (err) {
     return false
   }

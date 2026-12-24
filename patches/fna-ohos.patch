@@ -75,6 +75,19 @@ diff --git a/src/FNAPlatform/SDL2_FNAPlatform.cs b/src/FNAPlatform/SDL2_FNAPlatf
  		}
  
  		public static bool IsMobilePlatform()
+@@ -900,6 +900,12 @@
+ 			char* charsBuffer = stackalloc char[32]; // SDL_TEXTINPUTEVENT_TEXT_SIZE
+ 			while (SDL.SDL_PollEvent(out evt) == 1)
+ 			{
++				// A2: SDL OHOS blocks the game thread while backgrounded; on resume
++				// reset elapsed time so the first frame does not jump by background dt.
++				if (evt.type == SDL.SDL_EventType.SDL_APP_DIDENTERFOREGROUND)
++				{
++					game.ResetElapsedTime();
++				}
+ 				// Keyboard
+ 				if (evt.type == SDL.SDL_EventType.SDL_KEYDOWN)
+ 				{
 diff --git a/src/TitleContainer.cs b/src/TitleContainer.cs
 --- a/src/TitleContainer.cs
 +++ b/src/TitleContainer.cs

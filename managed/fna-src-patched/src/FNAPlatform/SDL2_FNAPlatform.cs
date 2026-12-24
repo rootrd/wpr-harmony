@@ -900,6 +900,12 @@ namespace Microsoft.Xna.Framework
 			char* charsBuffer = stackalloc char[32]; // SDL_TEXTINPUTEVENT_TEXT_SIZE
 			while (SDL.SDL_PollEvent(out evt) == 1)
 			{
+				// A2: SDL OHOS blocks the game thread while backgrounded; on resume
+				// reset elapsed time so the first frame does not jump by background dt.
+				if (evt.type == SDL.SDL_EventType.SDL_APP_DIDENTERFOREGROUND)
+				{
+					game.ResetElapsedTime();
+				}
 				// Keyboard
 				if (evt.type == SDL.SDL_EventType.SDL_KEYDOWN)
 				{
